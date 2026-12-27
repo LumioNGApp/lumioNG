@@ -112,6 +112,7 @@ Also available: `print()`, `printjson()`, `console.log/info/warn/error`, `load("
 
 | Method | Status |
 | --- | --- |
+| `<cursor>.close()` | Supported |
 | `<cursor>.count()` | Supported |
 | `<cursor>.explain()` | Supported |
 | `<cursor>.forEach()` | Supported |

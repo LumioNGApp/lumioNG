@@ -76,8 +76,9 @@ Every release has an installer and a portable (no-install) build for each platfo
 | **Linux** (x64) | `.deb` (Debian, Ubuntu, Mint); other distributions use the AppImage | `.AppImage` |
 
 The builds are not code-signed yet. On Windows, choose **More info → Run anyway** in SmartScreen.
-On macOS, right-click the app and choose **Open** the first time (or run
-`xattr -cr /Applications/LumioNG.app` if macOS says it is damaged).
+On macOS 15 and later, open the app once, then choose **System Settings → Privacy & Security → Open
+Anyway**; on macOS 14 and earlier, right-click the app and choose **Open**. If macOS says the app is
+damaged, run `xattr -cr /Applications/LumioNG.app`.
 
 ## Features
 

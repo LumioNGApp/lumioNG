@@ -162,9 +162,8 @@ Conventions:
 - Get a client with `state.client(session_id).await?`; write services use
   `state.writable_client(...)`, which enforces the connection's read-only flag, wrapped in
   `state.audited(...)`; data that must never be decrypted (MCP, compare / sync) uses `state.raw_client`.
-- Long operations take a **cancel flag** scoped per session (`CancelScope::Interactive` for grid /
-  console work, `CancelScope::Job` for imports, exports and downloads) so Stop in one place never
-  aborts the other.
+- Long operations poll `run_cancel()`, the token of the enclosing `with_run_cancel(token, …)`: each query
+  run, import, export and download has its own, so Stop in one place never aborts another.
 - Streaming work (exports, imports, change streams, MCP activity) reports through `Sink<T>`
   (the former `tauri::ipc::Channel`), batched to avoid one UI update per event.
 

@@ -17,7 +17,7 @@
 
 name = "lumio-ng"
 productName = "LumioNG"
-version = "0.7.0"
+version = "0.8.0"
 # Same identifier as the Tauri builds. The config/data folders are resolved by
 # `Paths::for_identifier("LumioNG")` in lumio-core, not from this value, but keep both equal.
 identifier = "LumioNG"
