@@ -25,12 +25,6 @@ pub fn doc_matches_search<S: AsRef<str>>(doc: &Doc, columns: &[S], re: &Regex) -
     columns.iter().any(|c| re.is_match(&display_at(doc, c.as_ref())))
 }
 
-/// Indices of matching rows; `re == None` means "no filter" and returns `None`.
-pub fn matching_indices<S: AsRef<str>>(docs: &[Doc], columns: &[S], re: Option<&Regex>) -> Option<Vec<usize>> {
-    let re = re?;
-    Some(docs.iter().enumerate().filter(|(_, d)| doc_matches_search(d, columns, re)).map(|(i, _)| i).collect())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -82,22 +76,4 @@ mod tests {
         assert!(doc_matches_search(&d, &COLS, &re("blue")));
     }
 
-    fn docs() -> Vec<Doc> {
-        vec![doc(json!({ "name": "Alpha" })), doc(json!({ "name": "Beta" })), doc(json!({ "name": "Gamma" }))]
-    }
-
-    #[test]
-    fn none_regex_means_unfiltered() {
-        assert_eq!(matching_indices(&docs(), &["name"], None), None);
-    }
-
-    #[test]
-    fn indices_in_order() {
-        assert_eq!(matching_indices(&docs(), &["name"], Some(&re("^(alpha|gamma)$"))), Some(vec![0, 2]));
-    }
-
-    #[test]
-    fn empty_not_none_when_nothing_matches() {
-        assert_eq!(matching_indices(&docs(), &["name"], Some(&re("zzz"))), Some(vec![]));
-    }
 }

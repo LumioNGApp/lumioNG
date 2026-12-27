@@ -64,13 +64,15 @@ pub fn parse_host_info(
     })
 }
 
+pub use crate::server_metrics::OpId;
+
 /// The driver's default `app_name` (see `lumio-core` client options) — tells LumioNG's own ops
 /// apart from other clients in the Current Operations panel.
 pub const OWN_APP_NAME: &str = "LumioNG";
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpInfo {
-    pub opid: f64,
+    pub opid: OpId,
     pub secs_running: Option<f64>,
     pub op: Option<String>,
     pub ns: Option<String>,
@@ -79,8 +81,7 @@ pub struct OpInfo {
     pub app_name: Option<String>,
 }
 
-/// Curate a `currentOp` response into a list sorted by longest-running first. Sharded-cluster
-/// opids (`"shard:12345"` strings) are skipped.
+/// Curate a `currentOp` response into a list sorted by longest-running first.
 pub fn parse_current_ops(json: &str) -> Result<Vec<OpInfo>, serde_json::Error> {
     let d = parse_obj(json)?;
     let mut ops: Vec<OpInfo> = d
@@ -90,7 +91,7 @@ pub fn parse_current_ops(json: &str) -> Result<Vec<OpInfo>, serde_json::Error> {
         .flatten()
         .filter_map(|o| {
             Some(OpInfo {
-                opid: o.get("opid").and_then(num_from_ext)?,
+                opid: OpId::parse(o.get("opid")?)?,
                 secs_running: o.get("secs_running").and_then(num_from_ext),
                 op: str_of(o.get("op")),
                 ns: str_of(o.get("ns")),
@@ -212,18 +213,19 @@ mod tests {
         .to_string();
         let ops = parse_current_ops(&j).unwrap();
         assert_eq!(ops.len(), 2);
-        assert_eq!(ops[0].opid, 2.0);
+        assert_eq!(ops[0].opid, OpId::Num(2.0));
         assert_eq!(ops[0].secs_running, Some(40.0));
         assert_eq!(ops[0].desc.as_deref(), Some("conn7"));
         assert_eq!(ops[0].app_name.as_deref(), Some("LumioNG"));
-        assert_eq!(ops[1].opid, 1.0);
+        assert_eq!(ops[1].opid, OpId::Num(1.0));
         assert_eq!(ops[1].op.as_deref(), Some("query"));
         assert_eq!(ops[1].app_name.as_deref(), Some("mongosh 2.1.1"));
     }
 
     #[test]
-    fn current_ops_skip_string_opids_and_missing_inprog() {
-        assert!(parse_current_ops(&json!({ "inprog": [{ "opid": "shard01:5", "op": "query" }] }).to_string()).unwrap().is_empty());
+    fn current_ops_keep_mongos_string_opids_and_allow_missing_inprog() {
+        let ops = parse_current_ops(&json!({ "inprog": [{ "opid": "shard01:5", "op": "query" }, { "op": "no opid" }] }).to_string()).unwrap();
+        assert_eq!(ops.iter().map(|o| o.opid.clone()).collect::<Vec<_>>(), [OpId::Str("shard01:5".into())]);
         assert!(parse_current_ops("{}").unwrap().is_empty());
     }
 }

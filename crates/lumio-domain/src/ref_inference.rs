@@ -68,11 +68,6 @@ pub fn score_candidate(hits: usize, sampled: usize) -> f64 {
     (hits as f64 / sampled as f64).clamp(0.0, 1.0)
 }
 
-/// Items scoring at least `min` (pass [`MIN_REF_SCORE`] for the default).
-pub fn keep_strong<T>(items: Vec<T>, score: impl Fn(&T) -> f64, min: f64) -> Vec<T> {
-    items.into_iter().filter(|i| score(i) >= min).collect()
-}
-
 /// Up to `limit` distinct ObjectId values (canonical ExtJSON text) found at `path` in the sampled
 /// documents; array fields contribute their ObjectId elements. DBRefs count by their `$id`.
 pub fn collect_ref_values(docs: &[Doc], path: &str, limit: usize) -> Vec<String> {
@@ -177,10 +172,8 @@ mod tests {
     #[test]
     fn score_threshold_filters_weak_matches() {
         assert_eq!(MIN_REF_SCORE, 0.8);
-        let scored =
-            vec![("a", score_candidate(20, 20)), ("b", score_candidate(16, 20)), ("c", score_candidate(15, 20))];
-        let kept = keep_strong(scored, |s| s.1, MIN_REF_SCORE);
-        assert_eq!(kept.iter().map(|s| s.0).collect::<Vec<_>>(), ["a", "b"]);
+        assert!(score_candidate(16, 20) >= MIN_REF_SCORE);
+        assert!(score_candidate(15, 20) < MIN_REF_SCORE);
     }
 
     #[test]

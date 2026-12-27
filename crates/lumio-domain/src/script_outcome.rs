@@ -4,8 +4,6 @@
 //! depend on core); callers map `ResultDisplay`'s variant to [`ResultKind`] and pass whether a
 //! provenance is present.
 
-use crate::doc::Doc;
-
 /// The variant of core's `ResultDisplay`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultKind {
@@ -35,11 +33,6 @@ pub fn display_mode(result: ResultKind, has_provenance: bool) -> DisplayMode {
     }
 }
 
-/// Parses Canonical ExtJSON rows. JS threw on a malformed row; here the first error is returned.
-pub fn parse_rows<S: AsRef<str>>(rows: &[S]) -> Result<Vec<Doc>, serde_json::Error> {
-    rows.iter().map(|s| serde_json::from_str::<Doc>(s.as_ref())).collect()
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ResultViewMode {
     Grid,
@@ -63,7 +56,6 @@ pub fn next_result_view(current: ResultViewMode, mode: DisplayMode, has_console_
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
     use DisplayMode as D;
     use ResultViewMode as V;
 
@@ -88,13 +80,6 @@ mod tests {
     #[test]
     fn cursor_query_without_provenance_is_grid_readonly() {
         assert_eq!(display_mode(ResultKind::CursorQuery, false), D::GridReadonly);
-    }
-
-    #[test]
-    fn parses_ext_json_rows() {
-        let rows = parse_rows(&[r#"{"a":1}"#]).unwrap();
-        assert_eq!(serde_json::Value::Object(rows[0].clone()), json!({"a": 1}));
-        assert!(parse_rows(&["{"]).is_err());
     }
 
     #[test]

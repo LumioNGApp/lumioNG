@@ -1,8 +1,5 @@
-//! Grid helpers: sort keys (cycle, build), projection (port of `grid.ts`), plus the preview
-//! app's `columns` / `cell_text`.
+//! Grid helpers: sort keys (cycle, build), projection (port of `grid.ts`), and `columns`.
 use serde_json::{Map, Value};
-
-use crate::cell_preview::{preview_cell, DEFAULT_PREVIEW_MAX};
 
 /// Sort direction (`1` asc / `-1` desc in the sort document).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -154,12 +151,6 @@ pub fn columns(docs: &[Value]) -> Vec<String> {
         out.insert(0, "_id".to_string());
     }
     out
-}
-
-/// One-line cell text: `preview_cell` (120 units, dates in UTC) with newlines shown as `⏎`,
-/// since a Slint `Text` would otherwise wrap to several lines.
-pub fn cell_text(v: &Value) -> String {
-    preview_cell(Some(v), DEFAULT_PREVIEW_MAX).text.replace('\n', "↵")
 }
 
 #[cfg(test)]
@@ -320,17 +311,5 @@ mod tests {
         let merged: Vec<String> =
             limit_columns_to_depth(&merge_columns(None, &typed), Some(1)).into_iter().map(|c| c.path).collect();
         assert_eq!(columns(&docs), merged);
-    }
-    #[test]
-    fn cell_text_uses_legacy_preview() {
-        assert_eq!(cell_text(&json!({"$oid": "65a1"})), "65a1");
-        assert_eq!(cell_text(&json!({"$numberLong": "9007199254740993"})), "9007199254740993");
-        assert_eq!(cell_text(&json!({"$date": {"$numberLong": "1700000000123"}})), "2023-11-14 22:13");
-        assert_eq!(cell_text(&json!({"x": 1, "y": "a"})), "{ x: 1, y: a }");
-        assert_eq!(cell_text(&json!([1, 2])), "[2] 1, 2");
-    }
-    #[test]
-    fn cell_text_flattens_newlines() {
-        assert_eq!(cell_text(&json!("a\nb")), "a↵b");
     }
 }

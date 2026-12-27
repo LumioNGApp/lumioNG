@@ -72,10 +72,45 @@ pub fn seed_modal_edit_text(value: &Value) -> String {
 
 /// Modal commit: a string original commits the literal text; otherwise the text is parsed as JSON.
 pub fn commit_modal_value(original: &Value, text: &str) -> RebuildResult {
-    if original.is_string() {
-        return Ok(Value::String(text.to_string()));
+    match original {
+        Value::String(o) => Ok(Value::String(with_line_endings_of(o, text))),
+        _ => rebuild_json_value(text),
     }
-    rebuild_json_value(text)
+}
+
+/// The lines of `s`, each with its line ending.
+fn lines_with_endings(s: &str) -> Vec<(&str, &str)> {
+    let mut out = Vec::new();
+    let mut rest = s;
+    while let Some(i) = rest.find(['\r', '\n']) {
+        let n = if rest[i..].starts_with("\r\n") { 2 } else { 1 };
+        out.push((&rest[..i], &rest[i..i + n]));
+        rest = &rest[i + n..];
+    }
+    out.push((rest, ""));
+    out
+}
+
+/// `text` with the line endings of `original`: the editor turns them all into `\n`. Lines before and
+/// after the edit keep their own, the edited ones get the first one used.
+fn with_line_endings_of(original: &str, text: &str) -> String {
+    if !original.contains('\r') {
+        return text.to_string();
+    }
+    let (old, new) = (lines_with_endings(original), lines_with_endings(text));
+    let first = old[0].1;
+    let same = |(a, b): &(&(&str, &str), &(&str, &str))| a.0 == b.0;
+    let head = old.iter().zip(&new).take_while(same).count();
+    let tail = old.iter().rev().zip(new.iter().rev()).take_while(same).count().min(old.len().min(new.len()) - head);
+    let last = new.len() - 1;
+    let ending = |i: usize| match i {
+        _ if i == last => "",
+        _ if i < head => old[i].1,
+        _ if i + tail >= new.len() => old[old.len() + i - new.len()].1,
+        _ => first,
+    };
+    // A kept last line has no ending of its own to lend.
+    new.iter().enumerate().flat_map(|(i, (line, _))| [*line, if i < last && ending(i).is_empty() { first } else { ending(i) }]).collect()
 }
 
 /// Rebuild a value with the same BSON type as `original` from user text.
@@ -106,23 +141,46 @@ pub fn build_set_update(key: &str, value: &Value) -> String {
     stringify(&json!({ "$set": { key: value } }))
 }
 
-/// Immutably set a dot-path, cloning each object along the way; missing or non-object
-/// intermediates (arrays included) become new objects.
+/// A copy of `doc` with a dot-path set, as `$set` would (array elements by index; a field name inside
+/// an array changes nothing).
 pub fn set_by_path(doc: &Doc, path: &str, value: Value) -> Doc {
     let mut out = doc.clone();
+    set_in_doc(&mut out, path, value);
+    out
+}
+
+fn set_in_doc(doc: &mut Doc, path: &str, value: Value) {
     match path.split_once('.') {
         None => {
-            out.insert(path.to_string(), value);
+            doc.insert(path.to_string(), value);
         }
-        Some((key, rest)) => {
-            let child = match doc.get(key) {
-                Some(Value::Object(o)) => o.clone(),
-                _ => Map::new(),
-            };
-            out.insert(key.to_string(), Value::Object(set_by_path(&child, rest, value)));
-        }
+        Some((key, rest)) => set_in_value(doc.entry(key.to_string()).or_insert(Value::Null), rest, value),
     }
-    out
+}
+
+/// Longest gap `$set` fills with nulls (the server's own limit).
+const MAX_ARRAY_GAP: usize = 1_500_000;
+
+fn set_in_value(node: &mut Value, path: &str, value: Value) {
+    if let Value::Array(items) = node {
+        let (head, rest) = path.split_once('.').map_or((path, None), |(h, r)| (h, Some(r)));
+        let index = head.parse::<usize>().ok().filter(|i| head.bytes().all(|b| b.is_ascii_digit()) && i.saturating_sub(items.len()) <= MAX_ARRAY_GAP);
+        let Some(i) = index else { return };
+        if i >= items.len() {
+            items.resize(i + 1, Value::Null);
+        }
+        match rest {
+            None => items[i] = value,
+            Some(rest) => set_in_value(&mut items[i], rest, value),
+        }
+        return;
+    }
+    if !node.is_object() {
+        *node = Value::Object(Map::new());
+    }
+    if let Value::Object(o) = node {
+        set_in_doc(o, path, value);
+    }
 }
 
 #[cfg(test)]
@@ -296,6 +354,17 @@ mod tests {
         );
     }
     #[test]
+    fn commit_keeps_the_line_endings() {
+        let commit = |o: &str, t: &str| commit_modal_value(&json!(o), t).unwrap().as_str().unwrap().to_string();
+        assert_eq!(commit("a\r\nb\r\n", "a\nb\n"), "a\r\nb\r\n");
+        assert_eq!(commit("a\r\nb\nc\rd", "a\nb\nc\nd"), "a\r\nb\nc\rd");
+        assert_eq!(commit("a\r\nb\nc", "a\nx\ny\nb\nc"), "a\r\nx\r\ny\r\nb\nc");
+        assert_eq!(commit("a\r\nb", "a\nb\nc"), "a\r\nb\r\nc");
+        assert_eq!(commit("a\nb", "a\n\nb"), "a\n\nb");
+        assert_eq!(commit("a\r\nb", ""), "");
+    }
+
+    #[test]
     fn commit_parses_json() {
         assert_eq!(commit_modal_value(&json!({"a": 1}), r#"{"a":2}"#), Ok(json!({"a": 2})));
     }
@@ -362,6 +431,14 @@ mod tests {
     #[test]
     fn set_creates_intermediates() {
         assert_eq!(set_by_path(&Doc::new(), "a.b", json!(1)), doc(json!({"a": {"b": 1}})));
+    }
+    #[test]
+    fn set_inside_an_array_keeps_the_array() {
+        let d = doc(json!({"items": [{"sku": "a", "qty": 1}, {"sku": "b"}], "tags": ["x", "y"]}));
+        assert_eq!(set_by_path(&d, "items.0.qty", json!(5))["items"], json!([{"sku": "a", "qty": 5}, {"sku": "b"}]));
+        assert_eq!(set_by_path(&d, "tags.1", json!("z"))["tags"], json!(["x", "z"]));
+        assert_eq!(set_by_path(&d, "tags.3", json!("w"))["tags"], json!(["x", "y", null, "w"]), "MongoDB fills the gap with null");
+        assert_eq!(set_by_path(&d, "items.sku", json!("q")), d, "the server refuses a field name inside an array");
     }
     /// Rust borrows make mutation of the input impossible; this checks the original is unchanged.
     #[test]

@@ -149,42 +149,6 @@ pub fn parse_search_index_list<S: AsRef<str>>(raw: &[S]) -> Vec<SearchIndexRow> 
         .collect()
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AtlasProject {
-    pub id: String,
-    pub name: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AtlasCluster {
-    pub name: String,
-    pub state: String,
-    pub cluster_type: String,
-    pub mongo_version: String,
-    pub srv: Option<String>,
-    pub standard: Option<String>,
-    pub private_srv: Option<String>,
-}
-
-/// The connection string to prefill the form with: SRV when Atlas published one.
-pub fn cluster_uri(c: &AtlasCluster) -> Option<&str> {
-    c.srv.as_deref().or(c.standard.as_deref())
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ClusterStatus {
-    Ready,
-    NoConnection,
-}
-
-pub fn cluster_status(c: &AtlasCluster) -> ClusterStatus {
-    if cluster_uri(c).is_some_and(|u| !u.is_empty()) {
-        ClusterStatus::Ready
-    } else {
-        ClusterStatus::NoConnection
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -263,30 +227,5 @@ mod tests {
         assert_eq!(serde_json::from_str::<Value>(&rows[0].definition).unwrap(), json!({ "mappings": { "dynamic": true } }));
         assert_eq!(serde_json::from_str::<Value>(&rows[2].definition).unwrap(), json!({ "mappings": { "dynamic": false } }));
         assert!(parse_search_index_list(&[json!({ "status": "READY" }).to_string()]).is_empty());
-    }
-
-    fn base() -> AtlasCluster {
-        AtlasCluster {
-            name: "C0".into(),
-            state: "IDLE".into(),
-            cluster_type: "REPLICASET".into(),
-            mongo_version: "7.0".into(),
-            srv: Some("mongodb+srv://c0.ab.mongodb.net".into()),
-            standard: Some("mongodb://h1:27017,h2:27017/?ssl=true".into()),
-            private_srv: None,
-        }
-    }
-
-    #[test]
-    fn cluster_uris() {
-        assert_eq!(cluster_uri(&base()), Some("mongodb+srv://c0.ab.mongodb.net"));
-        assert_eq!(cluster_uri(&AtlasCluster { srv: None, ..base() }), Some("mongodb://h1:27017,h2:27017/?ssl=true"));
-        assert_eq!(cluster_uri(&AtlasCluster { srv: None, standard: None, ..base() }), None);
-    }
-
-    #[test]
-    fn cluster_statuses() {
-        assert_eq!(cluster_status(&base()), ClusterStatus::Ready);
-        assert_eq!(cluster_status(&AtlasCluster { srv: None, standard: None, ..base() }), ClusterStatus::NoConnection);
     }
 }

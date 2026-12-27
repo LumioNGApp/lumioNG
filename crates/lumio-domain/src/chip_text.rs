@@ -96,6 +96,68 @@ fn local_date_text(ms: f64, off: OffsetFn) -> String {
     format!("{day} {h:02}:{mi:02}{secs}")
 }
 
+/// Items of a comma-separated list as typed; a comma inside a quoted string or a JSON value does not split.
+pub fn split_list(raw: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut rest = raw;
+    loop {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            return out;
+        }
+        let whole = rest.starts_with(['"', '{', '[']).then(|| {
+            let mut it = serde_json::Deserializer::from_str(rest).into_iter::<Value>();
+            it.next()?.ok()?;
+            Some(it.byte_offset())
+        });
+        let end = match whole.flatten().filter(|&n| rest[n..].trim_start().is_empty() || rest[n..].trim_start().starts_with(',')) {
+            Some(n) => n,
+            None => rest.find(',').unwrap_or(rest.len()),
+        };
+        let item = rest[..end].trim();
+        if !item.is_empty() {
+            out.push(item.to_string());
+        }
+        rest = rest[end..].trim_start();
+        rest = rest.strip_prefix(',').unwrap_or(rest);
+    }
+}
+
+/// A shown value as one item of a list: quoted when it would not read back as itself.
+pub fn list_item(shown: &str) -> String {
+    let plain = !shown.starts_with('"') && split_list(shown) == [shown];
+    if plain { shown.to_string() } else { str_json(shown) }
+}
+
+/// The string inside a quoted list item.
+pub fn quoted_text(item: &str) -> Option<String> {
+    item.starts_with('"').then(|| serde_json::from_str::<String>(item).ok()).flatten()
+}
+
+/// Typed text → JSON text without a field type to go by: JSON and constructor calls (`ObjectId("…")`)
+/// keep their type, anything else is a string. The inverse of [`literal_text`].
+pub fn literal_json(text: &str, now_ms: i64) -> String {
+    let t = crate::js::trim(text);
+    if let Ok(v) = serde_json::from_str::<Value>(t) {
+        return v.to_string();
+    }
+    if t.ends_with([')', '}', ']']) {
+        if let Some(p) = crate::mongosh_literal::parse_mongosh_value(t, 0, now_ms).filter(|p| p.end == t.len()) {
+            return stringify(&p.value);
+        }
+    }
+    str_json(t)
+}
+
+/// JSON text → the text that types it: a string shows without quotes unless it would then read as
+/// something else (`"123"`, `"true"`, `" a"`).
+pub fn literal_text(json: &str) -> String {
+    match serde_json::from_str::<Value>(json) {
+        Ok(Value::String(s)) if literal_json(&s, 0) == str_json(&s) => s,
+        _ => json.to_string(),
+    }
+}
+
 /// A value's JSON text as a person would read it.
 pub fn display_value(text: &str, off: OffsetFn) -> String {
     readable(text, false, off)
@@ -157,6 +219,30 @@ pub fn chip_parts(c: &Chip, off: OffsetFn) -> ChipParts {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn literals_keep_their_type_through_the_text() {
+        for j in ["\"a\"", "\"123\"", "123", "\"true\"", "true", "null", "\"\"", "\" a\"", "{\"$oid\":\"652f1a9e0000000000000c41\"}", "\"a, b\""] {
+            assert_eq!(literal_json(&literal_text(j), 0), j);
+        }
+        assert_eq!(literal_text("\"a\""), "a");
+        assert_eq!(literal_text("\"123\""), "\"123\"");
+        assert_eq!(literal_json("ObjectId(\"652f1a9e0000000000000c41\")", 0), "{\"$oid\":\"652f1a9e0000000000000c41\"}");
+        assert_eq!(literal_json("ObjectId(", 0), "\"ObjectId(\"");
+    }
+
+    #[test]
+    fn lists_split_on_commas_outside_quotes() {
+        assert_eq!(split_list("a, b ,, c"), ["a", "b", "c"]);
+        assert_eq!(split_list("\"Hanoi, VN\", x"), ["\"Hanoi, VN\"", "x"]);
+        assert_eq!(split_list("5\" pipe, \"open"), ["5\" pipe", "\"open"]);
+        assert_eq!(split_list("{\"a\":1,\"b\":2}, 3"), ["{\"a\":1,\"b\":2}", "3"]);
+        for s in ["a", "Hanoi, VN", "\"q\"", " a", ""] {
+            let item = list_item(s);
+            assert_eq!(split_list(&item), std::slice::from_ref(&item));
+            assert_eq!(quoted_text(&item).unwrap_or(item), s);
+        }
+    }
 
     // Tests run at UTC+7 (no DST) so local-time handling is visible.
     fn ict(_: i64) -> i32 {

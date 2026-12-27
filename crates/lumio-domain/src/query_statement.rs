@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use regex::Regex;
 
 use crate::completion::{byte_to_char, char_to_byte};
+use crate::script_scan::literal_end;
 
 /// Full mongosh-style statement seeded into a new Query editor.
 pub fn aggregate_template(coll: &str) -> String {
@@ -79,19 +80,10 @@ pub fn statement_spans(text: &str) -> Vec<(usize, usize)> {
     };
     let (mut depth, mut start, mut i) = (0i32, 0usize, 0usize);
     let mut line_has_code = false;
+    let mut prev = ' ';
     while i < chars.len() {
         let c = chars[i];
         match c {
-            '"' | '\'' | '`' => {
-                i += 1;
-                while i < chars.len() && chars[i] != c {
-                    if chars[i] == '\\' {
-                        i += 1;
-                    }
-                    i += 1;
-                }
-                line_has_code = true;
-            }
             '/' if chars.get(i + 1) == Some(&'/') => {
                 while i < chars.len() && chars[i] != '\n' {
                     i += 1;
@@ -105,7 +97,16 @@ pub fn statement_spans(text: &str) -> Vec<(usize, usize)> {
                 while i + 1 < chars.len() && !(chars[i] == '*' && chars[i + 1] == '/') {
                     i += 1;
                 }
-                i += 1;
+                i += 2;
+                continue;
+            }
+            '"' | '\'' | '`' | '/' => {
+                line_has_code = true;
+                if let Some(end) = literal_end(&chars, i, prev) {
+                    prev = c;
+                    i = end;
+                    continue;
+                }
             }
             '(' | '[' | '{' => {
                 depth += 1;
@@ -129,6 +130,9 @@ pub fn statement_spans(text: &str) -> Vec<(usize, usize)> {
             }
             c if !c.is_whitespace() => line_has_code = true,
             _ => {}
+        }
+        if !c.is_whitespace() {
+            prev = c;
         }
         i += 1;
     }
@@ -204,6 +208,19 @@ mod tests {
         let t = r#"db.getCollection("movies").aggregate([{ "$ma"#;
         let h = method_head_at(t, t.len()).unwrap();
         assert_eq!((h.method.as_str(), h.coll.as_str()), ("aggregate", "movies"));
+    }
+
+    #[test]
+    fn a_regex_with_a_quote_or_slashes_does_not_join_statements() {
+        for first in ["db.u.find({ n: /O'Brien/ })", "db.u.find({ u: /http:\\/\\//i })", "db.u.find({ n: /[/']/ })", "/* it's */ db.u.find({ a: 4 / 2 })", "db.u.find() // it's"] {
+            let text = format!("{first};\ndb.u.deleteMany({{ old: true }});");
+            let got: Vec<String> = statement_spans(&text).iter().map(|(a, b)| text.chars().skip(*a).take(b - a).collect()).collect();
+            if first.contains("//") && first.ends_with('s') {
+                assert_eq!(got.len(), 1, "the ; is in the comment");
+            } else {
+                assert_eq!(got, [first, "db.u.deleteMany({ old: true })"]);
+            }
+        }
     }
 
     #[test]

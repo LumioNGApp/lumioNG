@@ -71,6 +71,18 @@ pub fn history_script(script: &str) -> String {
     )
 }
 
+/// Whether a script names a password, so that it must not be written to disk (`mongosh` leaves the same
+/// calls out of its history).
+pub fn holds_secret(script: &str) -> bool {
+    static SECRET: std::sync::LazyLock<regex::Regex> = std::sync::LazyLock::new(|| {
+        regex::Regex::new(
+            r#"(?i)\b(createUser|updateUser)\b["'\]\s]*[(:]|\b(changeUserPassword|auth)\s*\(|\b(pwd|password|passwd|secretAccessKey|secret_?key|client_?secret)["'\s]*[:=]\s*["'`]|mongodb(\+srv)?://[^\s/@]*:[^\s/@]*@"#,
+        )
+        .expect("valid pattern")
+    });
+    SECRET.is_match(script)
+}
+
 /// Records a run in a newest-first list. If the newest entry of the same (non-null) tab has the
 /// same script and db, it is updated (runs+1, new at/ms/outcome/labels) and moved to the front;
 /// otherwise a new entry is prepended. Capped to [`HISTORY_CAP`]; a long script is kept as
@@ -173,6 +185,22 @@ pub fn serialize_history(list: &[HistoryEntry]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scripts_with_a_password_are_recognized() {
+        for s in [
+            "db.createUser({user: 'a', pwd: x})",
+            "db.runCommand({ \"updateUser\": 'a' })",
+            "db.auth('a', 'b')",
+            "const c = { password : \"p\" }",
+            "connect('mongodb://a:b@h/db')",
+        ] {
+            assert!(holds_secret(s), "{s}");
+        }
+        for s in ["db.users.find({ password: { $exists: false } })", "db.c.find({ auth: 1 })", "db.c.find({ url: 'mongodb://h/db' })"] {
+            assert!(!holds_secret(s), "{s}");
+        }
+    }
 
     fn base() -> RunRecord {
         RunRecord {

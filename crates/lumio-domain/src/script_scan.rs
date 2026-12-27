@@ -14,7 +14,9 @@ const DESTRUCTIVE: &[&str] = &[
     "replace",
     "deleteOne",
     "deleteMany",
+    "delete",
     "remove",
+    "removeOne",
     "bulkWrite",
     "findOneAndUpdate",
     "findOneAndReplace",
@@ -24,25 +26,98 @@ const DESTRUCTIVE: &[&str] = &[
     "dropIndex",
     "dropDatabase",
     "drop",
+    "renameCollection",
+    "dropUser",
+    "dropAllUsers",
+    "dropRole",
+    "dropAllRoles",
 ];
+
+/// Raw commands and pipeline stages that destroy data, as the key of a document.
+static DESTRUCTIVE_KEYS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:^|[\s{,"'])(\$out|\$merge|dropDatabase|dropIndexes|dropAllUsersFromDatabase|dropAllRolesFromDatabase|dropUser|dropRole|drop|delete|update|findAndModify|renameCollection|bulkWrite|convertToCapped|collMod)["']?\s*:"#).expect("regex")
+});
+static RAW_COMMAND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:runCommand|adminCommand)\b").expect("regex"));
+/// `db.c["deleteMany"](…)`.
+static INDEXED_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\[\s*["'`](\w+)["'`]\s*\]\s*\("#).expect("regex"));
+/// Every document through the bulk builder.
+static BULK_ALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\.\s*find\s*\(\s*\{\s*\}\s*\)\s*\.\s*(delete|update)\s*\(").expect("regex"));
 
 /// Always critical regardless of arguments.
 const ALWAYS_CRITICAL: &[&str] = &["dropDatabase", "drop", "dropIndex", "dropIndexes"];
 /// Critical only with a literal empty filter — a whole-collection write in disguise.
 const CRITICAL_WHEN_EMPTY_FILTER: &[&str] = &["deleteMany", "updateMany", "remove"];
 
-static BLOCK_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?s)/\*.*?\*/").expect("regex"));
-static LINE_COMMENT: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"//[^\n]*").expect("regex"));
 /// Start of a literal `load("…")` call; the rest (back-reference to the quote) is matched by hand.
 static LOAD_HEAD: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?-u:\b)load\s*\(\s*(["'`])"#).expect("regex"));
 static LOAD_TAIL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\s*\)").expect("regex"));
 /// Every mention of the identifier `load`: calls, aliases, `globalThis.load`, …
 static LOAD_REF: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?-u:\b)load(?-u:\b)").expect("regex"));
 
-/// Strip block then line comments so commented-out code isn't flagged.
+/// End of the string, template or regex literal starting at `i`; `prev` is the last non-blank
+/// character before it (tells a regex from a division).
+pub(crate) fn literal_end(c: &[char], start: usize, prev: char) -> Option<usize> {
+    let ch = c[start];
+    let regex = ch == '/' && (prev == ' ' || "(,=:[!&|?{};+-*%<>~^".contains(prev));
+    if !regex && !matches!(ch, '"' | '\'' | '`') {
+        return None;
+    }
+    let (mut i, mut class) = (start + 1, false);
+    while i < c.len() {
+        match c[i] {
+            '\\' => i += 1,
+            '\n' if ch != '`' => break,
+            '[' if regex => class = true,
+            ']' if regex => class = false,
+            x if x == ch && !class => {
+                i += 1;
+                break;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    Some(i.min(c.len()))
+}
+
+/// Blanks out comments, leaving string, template and regex literals alone: `"http://x"` must not hide
+/// the rest of its line from the scan.
 fn strip_comments(src: &str) -> String {
-    let s = BLOCK_COMMENT.replace_all(src, " ");
-    LINE_COMMENT.replace_all(&s, " ").into_owned()
+    let c: Vec<char> = src.chars().collect();
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    // Last non-blank character copied: tells a regex literal from a division.
+    let mut prev = ' ';
+    while i < c.len() {
+        let ch = c[i];
+        let next = c.get(i + 1).copied();
+        if ch == '/' && next == Some('/') {
+            out.push(' ');
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if ch == '/' && next == Some('*') {
+            if let Some(end) = (i + 2..c.len().saturating_sub(1)).find(|&j| c[j] == '*' && c[j + 1] == '/') {
+                out.push(' ');
+                i = end + 2;
+                continue;
+            }
+        }
+        if let Some(end) = literal_end(&c, i, prev) {
+            out.extend(&c[i..end]);
+            prev = ch;
+            i = end;
+            continue;
+        }
+        out.push(ch);
+        if !ch.is_whitespace() {
+            prev = ch;
+        }
+        i += 1;
+    }
+    out
 }
 
 fn call_re(name: &str) -> Regex {
@@ -52,7 +127,23 @@ fn call_re(name: &str) -> Regex {
 /// Distinct destructive method names invoked in the script, in catalog order.
 pub fn scan_destructive(script: &str) -> Vec<String> {
     let code = strip_comments(script);
-    DESTRUCTIVE.iter().filter(|n| call_re(n).is_match(&code)).map(|n| n.to_string()).collect()
+    let mut out: Vec<String> = DESTRUCTIVE.iter().filter(|n| calls(&code, n)).map(|n| n.to_string()).collect();
+    for key in destructive_keys(&code) {
+        if !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
+}
+
+fn calls(code: &str, name: &str) -> bool {
+    call_re(name).is_match(code) || INDEXED_CALL.captures_iter(code).any(|c| &c[1] == name)
+}
+
+/// `$out` / `$merge` stages, and the commands given to `runCommand` / `adminCommand`.
+fn destructive_keys(code: &str) -> Vec<String> {
+    let raw = RAW_COMMAND.is_match(code);
+    DESTRUCTIVE_KEYS.captures_iter(code).map(|c| c[1].to_string()).filter(|k| raw || k.starts_with('$')).collect()
 }
 
 /// `.name()` or `.name({})` (literal empty first argument); a filter in a variable falls through.
@@ -65,7 +156,10 @@ fn has_empty_filter_call(code: &str, name: &str) -> bool {
 /// Distinct critical-tier method names: these always require a typed confirmation.
 pub fn scan_critical(script: &str) -> Vec<String> {
     let code = strip_comments(script);
-    let mut out: Vec<String> = ALWAYS_CRITICAL.iter().filter(|n| call_re(n).is_match(&code)).map(|n| n.to_string()).collect();
+    let mut out: Vec<String> = ALWAYS_CRITICAL.iter().filter(|n| calls(&code, n)).map(|n| n.to_string()).collect();
+    out.extend(destructive_keys(&code).into_iter().filter(|k| ALWAYS_CRITICAL.contains(&k.as_str())));
+    out.extend(BULK_ALL.captures_iter(&code).map(|c| c[1].to_string()));
+    out.dedup();
     for n in CRITICAL_WHEN_EMPTY_FILTER {
         if has_empty_filter_call(&code, n) && !out.iter().any(|o| o == n) {
             out.push(n.to_string());
@@ -138,6 +232,21 @@ pub const DEFAULT_LOAD_DEPTH: usize = 8;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_comment_marker_inside_a_literal_hides_nothing() {
+        for src in [
+            r#"var u = "http://x"; db.c.deleteMany({a: 1})"#,
+            r#"var u = 'a//b'; db.c.deleteMany({a: 1})"#,
+            "var u = `//`; db.c.deleteMany({a: 1})",
+            r#"var g = "/*"; db.c.deleteMany({a: 1}); var h = "*/""#,
+            r"db.x.find({u: /^http:\/\//}); db.c.deleteMany({a: 1})",
+            r#"var q = "it\"s //"; db.c.deleteMany({a: 1})"#,
+        ] {
+            assert_eq!(scan_destructive(src), ["deleteMany"], "{src}");
+        }
+        assert!(scan_destructive("var a = 4 / 2; // db.c.drop()\ndb.c.find()").is_empty());
+    }
 
     #[test]
     fn flags_update_delete_replace_remove_drop_family() {
@@ -266,5 +375,31 @@ mod tests {
     fn stops_at_the_depth_cap_on_cycles() {
         let (text, _) = with_loaded_snippets(r#"load("loop")"#, &lib, DEFAULT_LOAD_DEPTH);
         assert_eq!(text.lines().count(), 1 + DEFAULT_LOAD_DEPTH);
+    }
+}
+
+#[cfg(test)]
+mod indirect_tests {
+    use super::*;
+
+    #[test]
+    fn destructive_calls_are_found_in_every_form() {
+        for (src, op) in [
+            ("db.c.initializeOrderedBulkOp().find({}).delete().execute()", "delete"),
+            ("db.runCommand({dropDatabase: 1})", "dropDatabase"),
+            (r#"db.adminCommand({"renameCollection": "a.b", to: "a.c", dropTarget: true})"#, "renameCollection"),
+            ("db.c.aggregate([{ $out: 'x' }])", "$out"),
+            (r#"db.c.aggregate([{ "$merge": { into: 'x' } }])"#, "$merge"),
+            ("db.dropUser('a')", "dropUser"),
+            (r#"db.c["deleteMany"]({ a: 1 })"#, "deleteMany"),
+        ] {
+            assert_eq!(scan_destructive(src), [op], "{src}");
+        }
+        assert_eq!(scan_critical("db.runCommand({ dropDatabase: 1 })"), ["dropDatabase"]);
+        assert_eq!(scan_critical("b.find({}).delete()"), ["delete"]);
+        assert!(scan_critical("b.find({ a: 1 }).delete()").is_empty());
+        for src in ["db.c.find({ update: 1, drop: 2 })", "db.c.aggregate([{ $project: { m: { $mergeObjects: ['$a', '$b'] } } }])", "db.runCommand({ ping: 1 })", r#"rows["map"](f)"#] {
+            assert!(scan_destructive(src).is_empty(), "{src}");
+        }
     }
 }

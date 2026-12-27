@@ -265,7 +265,7 @@ fn unset_form() {
 
 #[test]
 fn every_new_stages_default_body_opens_in_its_form() {
-    for name in ["$sample", "$sortByCount", "$replaceRoot", "$unset"] {
+    for name in FORM_STAGES {
         assert!(parse_stage_form(name, &default_stage_body(name)).is_some(), "{name}");
     }
 }
@@ -454,12 +454,55 @@ fn none(_: &str) -> Option<Vec<String>> {
 }
 
 #[test]
-fn warns_match_after_reshape() {
-    for r in ["$group", "$project", "$unwind", "$addFields", "$set", "$lookup"] {
-        let out = w(&[entry(r, json!({}), true), entry("$match", json!({}), true)], &none);
-        assert!(out.contains(&StageWarning { index: 1, key: "match_after_reshape" }), "{r}");
+fn a_match_moves_only_over_stages_that_leave_its_fields_alone() {
+    let mv = |stages: &[(&str, Value)]| movable_match(&stages.iter().map(|(n, b)| entry(n, b.clone(), true)).collect::<Vec<_>>());
+    let m = ("$match", json!({"status": "a", "$or": [{"addr.city": "x"}, {"n": 1}]}));
+    for free in [
+        ("$addFields", json!({"total": 1})),
+        ("$lookup", json!({"from": "o", "localField": "a", "foreignField": "b", "as": "orders"})),
+        ("$unwind", json!("$tags")),
+        ("$project", json!({"secret": 0})),
+        ("$project", json!({"_id": 0})),
+        ("$project", json!({"status": 1, "addr": 1, "n": 1, "x": "$y"})),
+    ] {
+        assert_eq!(mv(&[free.clone(), m.clone()]), Some((1, 0)), "{free:?}");
+        assert_eq!(mv(&[free.clone(), ("$sort", json!({"n": 1})), m.clone()]), Some((2, 0)));
+        for wall in [("$limit", json!(5)), ("$skip", json!(5)), ("$group", json!({"_id": "$status"})), ("$sample", json!({"size": 1}))] {
+            assert_eq!(mv(&[free.clone(), wall.clone(), m.clone()]), None, "{wall:?}");
+        }
     }
-    assert!(w(&[entry("$match", json!({}), true), entry("$sort", json!({}), true)], &none).is_empty());
+    for touched in [
+        ("$addFields", json!({"status": 1})),
+        ("$set", json!({"addr": {}})),
+        ("$set", json!({"addr.city.zip": 1})),
+        ("$lookup", json!({"from": "o", "localField": "a", "foreignField": "b", "as": "n"})),
+        ("$unwind", json!({"path": "$tags", "includeArrayIndex": "n"})),
+        ("$project", json!({"status": 1, "n": 1})),
+        ("$project", json!({"status": "$s", "addr": 1, "n": 1})),
+        ("$project", json!({"n": 0})),
+        ("$group", json!({"_id": null, "count": {"$sum": 1}})),
+        ("$replaceRoot", json!({"newRoot": "$x"})),
+    ] {
+        assert_eq!(mv(&[touched.clone(), m.clone()]), None, "{touched:?}");
+    }
+    assert_eq!(mv(&[("$unwind", json!("$tags")), ("$match", json!({"$expr": {"$gt": ["$a", 1]}}))]), None);
+    assert_eq!(mv(&[("$unwind", json!("$tags")), ("$match", json!({}))]), None, "nothing to filter on yet");
+    // Stops at the wall, but still passes the stage after it.
+    assert_eq!(mv(&[("$limit", json!(5)), ("$unwind", json!("$tags")), m]), Some((2, 1)));
+}
+
+#[test]
+fn warns_when_a_match_could_run_earlier() {
+    let stages = [entry("$unwind", json!("$tags"), true), entry("$match", json!({"a": 1}), true)];
+    assert_eq!(w(&stages, &none), [StageWarning { index: 1, key: "match_after_reshape" }]);
+}
+
+#[test]
+fn group_by_fields_that_end_alike_keep_their_own_names() {
+    let m = GroupModel { by: Some(vec!["a.id".into(), "b.id".into(), "c".into()]), accumulators: vec![] };
+    let body = json!({"_id": {"a_id": "$a.id", "b_id": "$b.id", "c": "$c"}});
+    assert_eq!(build_stage_form(&StageForm::Group(m.clone())), body);
+    assert_eq!(parse_stage_form("$group", &body), Some(StageForm::Group(m)));
 }
 
 #[test]

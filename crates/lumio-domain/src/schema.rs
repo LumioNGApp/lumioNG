@@ -23,7 +23,35 @@ fn step<'a>(cur: &'a Value, seg: &str) -> Option<&'a Value> {
 }
 
 /// Value at pre-split path segments; `None` on a scalar/missing key mid-path or empty `segments`.
+/// A field whose own name contains a dot (`{"a.b": 1}`) is found too.
 pub fn get_by_segments<'a, S: AsRef<str>>(doc: &'a Doc, segments: &[S]) -> Option<&'a Value> {
+    get_nested(doc, segments).or_else(|| get_dotted(doc, segments))
+}
+
+/// True when `path` only resolves through a field name containing a dot: an update path cannot reach it.
+pub fn is_dotted_field(doc: &Doc, path: &str) -> bool {
+    let segs: Vec<&str> = path.split('.').collect();
+    get_nested(doc, &segs).is_none() && get_dotted(doc, &segs).is_some()
+}
+
+fn get_dotted<'a, S: AsRef<str>>(obj: &'a Map<String, Value>, segments: &[S]) -> Option<&'a Value> {
+    let mut key = String::new();
+    for (i, seg) in segments.iter().enumerate() {
+        if i > 0 {
+            key.push('.');
+        }
+        key.push_str(seg.as_ref());
+        let Some(v) = obj.get(&key) else { continue };
+        let rest = &segments[i + 1..];
+        let found = if rest.is_empty() { Some(v) } else { v.as_object().and_then(|o| get_dotted(o, rest)) };
+        if found.is_some() {
+            return found;
+        }
+    }
+    None
+}
+
+fn get_nested<'a, S: AsRef<str>>(doc: &'a Doc, segments: &[S]) -> Option<&'a Value> {
     let (first, rest) = segments.split_first()?;
     let mut cur = doc.get(first.as_ref())?;
     for seg in rest {
@@ -216,6 +244,17 @@ pub fn limit_columns_to_depth(cols: &[ColumnField], max_depth: Option<usize>) ->
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_field_name_with_a_dot_is_found_but_marked() {
+        let d = serde_json::json!({ "a.b": 1, "n": { "x.y": { "z": 2 } }, "p": { "q": 3 } });
+        let d = d.as_object().unwrap();
+        assert_eq!(get_by_path(d, "a.b"), Some(&serde_json::json!(1)));
+        assert_eq!(get_by_path(d, "n.x.y.z"), Some(&serde_json::json!(2)));
+        assert_eq!(get_by_path(d, "a.c"), None);
+        assert!(is_dotted_field(d, "a.b") && is_dotted_field(d, "n.x.y.z"));
+        assert!(!is_dotted_field(d, "p.q") && !is_dotted_field(d, "nope.x"));
+    }
     use serde_json::json;
 
     fn doc(v: Value) -> Doc {

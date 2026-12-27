@@ -304,7 +304,7 @@ impl ColorRef {
     }
 }
 
-/// A foreground/background pair (badges, pills).
+/// A foreground/background pair (pills).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Swatch {
     pub color: ColorRef,
@@ -317,20 +317,6 @@ const fn tinted(h: Hue, pct: u8) -> Swatch {
     Swatch { color: ColorRef::Hue(h), bg: ColorRef::Tint(h, pct) }
 }
 
-/// Badge colours for a BSON type name (the `BsonType` strings of the 0.6.0 `extjson` module, e.g.
-/// `objectId`, `int`); unknown/unmapped → neutral.
-pub fn bson_type_badge(bson_type: &str) -> Swatch {
-    match bson_type {
-        "objectId" | "object" => tinted(Hue::Mauve, 12),
-        "string" => tinted(Hue::Green, 12),
-        "double" | "int" | "long" | "decimal" => tinted(Hue::Blue, 12),
-        "array" | "binary" => tinted(Hue::Peach, 12),
-        "bool" => tinted(Hue::Pink, 12),
-        "date" => tinted(Hue::Teal, 12),
-        _ => NEUTRAL,
-    }
-}
-
 /// Pill colours for common status values; unknown → neutral.
 pub fn status_pill(value: &str) -> Swatch {
     match value {
@@ -340,50 +326,6 @@ pub fn status_pill(value: &str) -> Swatch {
         "cancelled" => tinted(Hue::Red, 10),
         _ => NEUTRAL, // includes "refunded"
     }
-}
-
-/// Token kinds of JSON / mongosh text.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ValueKind {
-    String,
-    Number,
-    Bool,
-    ObjectId,
-    Date,
-    Null,
-    Key,
-    Func,
-    Brace,
-    Op,
-}
-
-/// Colour of a JSON/mongosh value token kind.
-pub fn json_value_color(kind: ValueKind) -> ColorRef {
-    ColorRef::Hue(match kind {
-        ValueKind::String => Hue::Green,
-        ValueKind::Number => Hue::Blue,
-        ValueKind::Bool => Hue::Pink,
-        ValueKind::ObjectId => Hue::Mauve,
-        ValueKind::Date => Hue::Teal,
-        ValueKind::Null => Hue::Overlay0,
-        ValueKind::Key => Hue::Mauve,
-        ValueKind::Func => Hue::Teal,
-        ValueKind::Brace => Hue::Lavender,
-        ValueKind::Op => Hue::Sapphire,
-    })
-}
-
-/// The colour kind of a BSON type name, or `None` when it has no dedicated colour.
-pub fn bson_value_kind(bson_type: &str) -> Option<ValueKind> {
-    Some(match bson_type {
-        "string" => ValueKind::String,
-        "int" | "long" | "double" | "decimal" => ValueKind::Number,
-        "bool" => ValueKind::Bool,
-        "objectId" => ValueKind::ObjectId,
-        "date" => ValueKind::Date,
-        "null" => ValueKind::Null,
-        _ => return None,
-    })
 }
 
 /// The app tokens of app.css (`--bg`, `--panel`, …) resolved for one palette. Only the tokens the
@@ -501,18 +443,6 @@ mod tests {
     // ---- theme.test.ts ----
 
     #[test]
-    fn every_concrete_bson_type_has_a_non_neutral_badge() {
-        for t in ["objectId", "date", "int", "long", "double", "decimal", "binary", "string", "bool", "object", "array"] {
-            assert_ne!(bson_type_badge(t).bg, ColorRef::Hue(Hue::Surface0), "{t}");
-        }
-    }
-
-    #[test]
-    fn unknown_bson_type_gets_the_neutral_badge() {
-        assert_eq!(bson_type_badge("unknown"), Swatch { color: ColorRef::Hue(Hue::Subtext0), bg: ColorRef::Hue(Hue::Surface0) });
-    }
-
-    #[test]
     fn known_statuses_map_to_their_pill_colours() {
         assert_eq!(status_pill("paid"), Swatch { color: ColorRef::Hue(Hue::Green), bg: ColorRef::Tint(Hue::Green, 14) });
         assert_eq!(status_pill("cancelled"), Swatch { color: ColorRef::Hue(Hue::Red), bg: ColorRef::Tint(Hue::Red, 10) });
@@ -522,33 +452,6 @@ mod tests {
     fn unknown_status_falls_back_to_neutral() {
         assert_eq!(status_pill("zzz"), NEUTRAL);
         assert_eq!(status_pill("refunded"), NEUTRAL);
-    }
-
-    #[test]
-    fn json_value_color_per_token_kind() {
-        assert_eq!(json_value_color(ValueKind::String), ColorRef::Hue(Hue::Green));
-        assert_eq!(json_value_color(ValueKind::Number), ColorRef::Hue(Hue::Blue));
-        assert_eq!(json_value_color(ValueKind::ObjectId), ColorRef::Hue(Hue::Mauve));
-        assert_eq!(json_value_color(ValueKind::Null), ColorRef::Hue(Hue::Overlay0));
-    }
-
-    #[test]
-    fn bson_value_kind_maps_scalars() {
-        assert_eq!(bson_value_kind("string"), Some(ValueKind::String));
-        for t in ["int", "long", "double", "decimal"] {
-            assert_eq!(bson_value_kind(t), Some(ValueKind::Number), "{t}");
-        }
-        assert_eq!(bson_value_kind("bool"), Some(ValueKind::Bool));
-        assert_eq!(bson_value_kind("objectId"), Some(ValueKind::ObjectId));
-        assert_eq!(bson_value_kind("date"), Some(ValueKind::Date));
-        assert_eq!(bson_value_kind("null"), Some(ValueKind::Null));
-    }
-
-    #[test]
-    fn bson_value_kind_is_none_without_a_dedicated_colour() {
-        for t in ["object", "array", "binary", "unknown"] {
-            assert_eq!(bson_value_kind(t), None, "{t}");
-        }
     }
 
     #[test]
@@ -682,18 +585,13 @@ mod tests {
     }
 
     #[test]
-    fn status_pills_and_badges_are_readable() {
+    fn status_pills_are_readable() {
         for (name, p) in themes() {
             let t = Tokens::of(p);
             for v in ["paid", "pending", "shipped", "cancelled", "refunded"] {
                 let s = status_pill(v);
                 let c = contrast(s.color.resolve(p), s.bg.resolve(p));
                 assert!(c >= 4.5, "{name}: {v} pill = {c:.2}");
-            }
-            for ty in ["objectId", "string", "int", "array", "bool", "date", "null"] {
-                let s = bson_type_badge(ty);
-                let c = contrast(s.color.resolve(p), s.bg.resolve(p));
-                assert!(c >= 4.5, "{name}: {ty} badge = {c:.2}");
             }
             // The grid's neutral pill: muted on the border token (GridTheme `pill-bg`).
             let c = contrast(t.muted, t.border);

@@ -104,7 +104,7 @@ pub struct ConnectPlan {
     /// Contains credentials: never log it unmasked (`Debug` masks it).
     pub uri: String,
     pub read_only: bool,
-    /// The trimmed label, or the URI when the label is blank (legacy behaviour).
+    /// The trimmed label, or the server's host when the label is blank.
     pub label: String,
     /// Raw persisted value: "" | "dev" | "staging" | "prod" (see `crate::environment`).
     pub environment: String,
@@ -172,6 +172,8 @@ pub enum PlanError {
     Aws(AwsCredentialProblem),
     /// The named `*_enc` field is not valid obfuscated text (corrupt file / keychain entry).
     UnreadableSecret(&'static str),
+    /// A password typed among the extra options, which are stored as plain text.
+    SecretInOptions,
 }
 
 impl fmt::Display for PlanError {
@@ -180,6 +182,7 @@ impl fmt::Display for PlanError {
             PlanError::Invalid(m) => f.write_str(m),
             PlanError::Aws(p) => write!(f, "MONGODB-AWS credentials: {}", p.as_str()),
             PlanError::UnreadableSecret(field) => write!(f, "saved secret {field} cannot be read"),
+            PlanError::SecretInOptions => f.write_str("a password is among the extra options"),
         }
     }
 }
@@ -290,7 +293,7 @@ pub fn plan_connect(c: &SavedProfile) -> Result<ConnectPlan, PlanError> {
 
     Ok(ConnectPlan {
         connection_id: c.id,
-        label: if label.is_empty() { uri.clone() } else { label.to_string() },
+        label: if label.is_empty() { uri_label(&uri) } else { label.to_string() },
         uri,
         read_only: c.read_only,
         environment: c.environment.clone(),
@@ -298,6 +301,19 @@ pub fn plan_connect(c: &SavedProfile) -> Result<ConnectPlan, PlanError> {
         ssh,
         proxy,
     })
+}
+
+/// The hosts of a connection string, to name an unnamed connection: labels are shown, logged and
+/// audited, so nothing that may be a credential is kept.
+pub fn uri_label(uri: &str) -> String {
+    let rest = uri.split_once("://").map_or(uri, |(_, r)| r);
+    // A password may hold unescaped separators: everything up to the last '@' is user info.
+    let before_options = rest.split('?').next().unwrap_or(rest);
+    let host = match before_options.rsplit_once('@').or_else(|| rest.rsplit_once('@')) {
+        Some((_, h)) => h,
+        None => before_options,
+    };
+    host.split(['/', '?', '&']).next().unwrap_or_default().to_string()
 }
 
 #[cfg(test)]
@@ -497,10 +513,26 @@ mod tests {
     }
 
     #[test]
+    fn a_uri_label_never_holds_credentials() {
+        for (uri, label) in [
+            ("mongodb://bob:s3cret@db.example:27017/shop?tls=true", "db.example:27017"),
+            ("mongodb+srv://bob:p%40ss@c.example.net", "c.example.net"),
+            ("mongodb://a:1,b:2/?replicaSet=rs", "a:1,b:2"),
+            ("mongodb://bob:p/w@h1/db", "h1"),
+            ("mongodb://bob:p?w@h1/db", "h1"),
+            ("mongodb://bob:p@ss@h1/db?authMechanismProperties=x@y", "h1"),
+            ("localhost", "localhost"),
+        ] {
+            assert_eq!(uri_label(uri), label, "{uri}");
+        }
+    }
+
+    #[test]
     fn blank_label_falls_back_to_the_uri_and_validation_still_runs() {
         let p = SavedProfile { label: "  ".into(), ..saved() };
         let plan = plan_connect(&p).unwrap();
-        assert_eq!(plan.label, plan.uri);
+        assert_eq!(plan.label, uri_label(&plan.uri));
+        assert!(!plan.label.contains('@') && !plan.label.contains("://"), "{}", plan.label);
         assert!(matches!(plan_connect(&SavedProfile { host: "".into(), ..saved() }), Err(PlanError::Invalid(_))));
     }
 

@@ -75,6 +75,15 @@ pub enum OpId {
     Str(String),
 }
 
+impl OpId {
+    pub fn parse(v: &Value) -> Option<OpId> {
+        match v {
+            Value::String(s) if !s.is_empty() => Some(OpId::Str(s.clone())),
+            v => num_from_ext(v).map(OpId::Num),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct SlowOp {
     pub opid: OpId,
@@ -160,13 +169,7 @@ pub fn parse_slow_ops<S: AsRef<str>>(texts: &[S], own_app: &str) -> Vec<SlowOp> 
     let mut ops = Vec::new();
     for t in texts {
         let Some(o) = parse_obj_opt(t.as_ref()) else { continue };
-        let opid = match o.get("opid") {
-            Some(Value::String(s)) if !s.is_empty() => OpId::Str(s.clone()),
-            v => match v.and_then(num_from_ext) {
-                Some(n) => OpId::Num(n),
-                None => continue,
-            },
-        };
+        let Some(opid) = o.get("opid").and_then(OpId::parse) else { continue };
         let app_name = str_of(o.get("appName")).unwrap_or_default();
         if app_name == own_app {
             continue;

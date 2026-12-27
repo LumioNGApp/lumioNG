@@ -85,15 +85,6 @@ pub fn fields_to_text<S: AsRef<str>>(fields: &[S]) -> String {
     fields.iter().map(AsRef::as_ref).collect::<Vec<_>>().join(", ")
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct McpSession {
-    pub id: String,
-    pub label: String,
-    pub environment: String,
-    pub read_only: bool,
-    pub access: McpAccess,
-}
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct McpActivity {
     pub tool: String,
@@ -170,36 +161,9 @@ pub fn client_snippets(port: u16, token: &str) -> Vec<McpSnippet> {
             id: "vscode",
             label: "VS Code",
             kind: SnippetKind::Json,
-            text: stringify_pretty(&json!({ "servers": { name: { "type": "http", "url": url, "headers": { "Authorization": auth } } } })),
+            text: stringify_pretty(&json!({ "mcpServers": { name: { "type": "http", "url": url, "headers": { "Authorization": auth } } } })),
         },
     ]
-}
-
-/// A session as the app knows it, for [`exposed_sessions`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct SessionView<'a> {
-    pub id: &'a str,
-    pub label: &'a str,
-    /// `"connected"`, `"degraded"`, `"error"`…
-    pub status: &'a str,
-    pub environment: &'a str,
-    pub read_only: bool,
-    pub mcp_access: Option<McpAccess>,
-}
-
-/// The connections MCP may see: connected sessions whose access is not off.
-pub fn exposed_sessions(sessions: &[SessionView]) -> Vec<McpSession> {
-    sessions
-        .iter()
-        .filter(|s| matches!(s.status, "connected" | "degraded") && s.mcp_access != Some(McpAccess::Off))
-        .map(|s| McpSession {
-            id: s.id.into(),
-            label: s.label.into(),
-            environment: s.environment.into(),
-            read_only: s.read_only,
-            access: clamp_mcp_access(s.environment, s.mcp_access.map(McpAccess::as_str)),
-        })
-        .collect()
 }
 
 /// Newest first, bounded to `max`.
@@ -249,30 +213,7 @@ mod tests {
             snippets[0].text,
             "claude mcp add --transport http lumiong http://127.0.0.1:7737/mcp --header \"Authorization: Bearer tok123\""
         );
-        assert_eq!(serde_json::from_str::<Value>(&snippets[3].text).unwrap()["servers"]["lumiong"]["type"], "http");
-    }
-
-    fn sv<'a>(id: &'a str, label: &'a str, status: &'a str, env: &'a str, access: Option<McpAccess>) -> SessionView<'a> {
-        SessionView { id, label, status, environment: env, read_only: false, mcp_access: access }
-    }
-
-    #[test]
-    fn exposes_only_connected() {
-        let out = exposed_sessions(&[sv("a", "Local", "connected", "dev", None), sv("b", "Down", "error", "", None)]);
-        assert_eq!(
-            out,
-            vec![McpSession { id: "a".into(), label: "Local".into(), environment: "dev".into(), read_only: false, access: McpAccess::Read }]
-        );
-    }
-
-    #[test]
-    fn off_connections_are_not_listed() {
-        let out = exposed_sessions(&[
-            sv("a", "Hidden", "connected", "dev", Some(McpAccess::Off)),
-            sv("b", "Shared", "connected", "dev", Some(McpAccess::Write)),
-        ]);
-        assert_eq!(out.iter().map(|s| s.id.as_str()).collect::<Vec<_>>(), ["b"]);
-        assert_eq!(out[0].access, McpAccess::Write);
+        assert_eq!(serde_json::from_str::<Value>(&snippets[3].text).unwrap()["mcpServers"]["lumiong"]["type"], "http");
     }
 
     #[test]
@@ -282,8 +223,6 @@ mod tests {
         assert_eq!(clamp_mcp_access("prod", Some("off")), McpAccess::Off);
         assert_eq!(clamp_mcp_access("dev", None), McpAccess::Read);
         assert_eq!(clamp_mcp_access("dev", Some("bogus")), McpAccess::Read);
-        let out = exposed_sessions(&[sv("a", "P", "connected", "prod", Some(McpAccess::Write))]);
-        assert_eq!(out[0].access, McpAccess::Read);
     }
 
     #[test]

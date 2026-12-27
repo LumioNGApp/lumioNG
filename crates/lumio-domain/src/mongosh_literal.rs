@@ -50,7 +50,8 @@ impl Lit {
 struct Cursor<'a> {
     text: &'a str,
     pos: usize,
-    now_ms: i64,
+    /// `None`: "now" is refused, so it is never frozen to a fixed time.
+    now_ms: Option<i64>,
 }
 
 impl Cursor<'_> {
@@ -236,7 +237,7 @@ fn parse_constructor_call(c: &mut Cursor, name: &str) -> Option<Value> {
         "ISODate" => {
             let ms = match arg {
                 _ if n > 1 => return None,
-                None => c.now_ms,
+                None => c.now_ms?,
                 Some(Lit::Str(s)) => parse_iso_ms(s)? as i64,
                 Some(_) => return None,
             };
@@ -430,6 +431,15 @@ fn parse_value(c: &mut Cursor) -> Option<Lit> {
 
 /// Parses one literal value starting at byte `start`; `None` for anything outside the subset.
 pub fn parse_mongosh_value(text: &str, start: usize, now_ms: i64) -> Option<LiteralParse> {
+    parse_at(text, start, Some(now_ms))
+}
+
+/// [`parse_mongosh_value`] for text that is written back later: `ISODate()` is outside the subset.
+pub fn parse_fixed_value(text: &str, start: usize) -> Option<LiteralParse> {
+    parse_at(text, start, None)
+}
+
+fn parse_at(text: &str, start: usize, now_ms: Option<i64>) -> Option<LiteralParse> {
     let mut c = Cursor { text, pos: start, now_ms };
     let value = parse_value(&mut c)?.into_value();
     Some(LiteralParse { value, end: c.pos })

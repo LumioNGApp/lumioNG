@@ -85,11 +85,6 @@ impl LeafInputType {
     }
 }
 
-/// Whether the type has an editable input cell (binary/null/object/array/unknown: false).
-pub fn has_input(t: BsonType) -> bool {
-    LeafInputType::from_bson(t).is_some()
-}
-
 /// Raw text to load into the input when rendering a leaf cell ("" for non-leaf types).
 pub fn edit_text_of(value: &Value) -> String {
     let field = |k: &str| value.get(k).map(js_string).unwrap_or_else(|| "undefined".into());
@@ -189,7 +184,7 @@ mod tests {
     use LeafInputType as L;
 
     #[test]
-    fn has_input_by_type() {
+    fn only_leaf_types_have_an_input() {
         for t in [
             BsonType::String,
             BsonType::Bool,
@@ -200,10 +195,10 @@ mod tests {
             BsonType::Date,
             BsonType::ObjectId,
         ] {
-            assert!(has_input(t));
+            assert!(L::from_bson(t).is_some());
         }
         for t in [BsonType::Binary, BsonType::Null, BsonType::Object, BsonType::Array, BsonType::Unknown] {
-            assert!(!has_input(t));
+            assert!(L::from_bson(t).is_none());
         }
     }
 

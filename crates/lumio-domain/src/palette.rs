@@ -1,10 +1,9 @@
 //! Ranking/grouping for the command palette. Port of `palette.ts`.
 //! Match ranges are **char** indices into the label (JS used UTF-16 units); `split_by_ranges`
 //! takes the same units, so highlighting is unchanged.
-use serde_json::{json, Value};
 use unicode_normalization::char::{decompose_canonical, is_combining_mark};
 
-use crate::js::{trim, clip_utf16, stringify};
+use crate::js::{trim, clip_utf16};
 
 /// One row the palette can show. `group` is the section heading; `detail` is muted secondary text.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -204,50 +203,6 @@ pub fn split_by_ranges(label: &str, ranges: &[Range]) -> Vec<(String, bool)> {
     parts
 }
 
-/// What a namespace palette item points at, decoded from its id.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct NamespaceTarget {
-    pub db: String,
-    pub coll: Option<String>,
-}
-
-const NS_PREFIX: &str = "ns:";
-
-/// Palette items for every database and collection: collection rows first, then database rows.
-/// `databases` is (name, collections).
-pub fn namespace_palette_items(databases: &[(String, Vec<String>)], databases_group: &str, collections_group: &str) -> Vec<PaletteItem> {
-    let colls = databases.iter().flat_map(|(db, cs)| {
-        cs.iter().map(move |c| PaletteItem {
-            id: format!("{NS_PREFIX}{}", stringify(&json!([db, c]))),
-            group: collections_group.to_string(),
-            label: c.clone(),
-            detail: Some(db.clone()),
-            keywords: Some(format!("{db}.{c}")),
-            ..PaletteItem::default()
-        })
-    });
-    let dbs = databases.iter().map(|(db, _)| PaletteItem {
-        id: format!("{NS_PREFIX}{}", stringify(&json!([db, null]))),
-        group: databases_group.to_string(),
-        label: db.clone(),
-        ..PaletteItem::default()
-    });
-    colls.chain(dbs).collect()
-}
-
-/// Decodes an id made by `namespace_palette_items`; `None` for any other id.
-pub fn parse_namespace_id(id: &str) -> Option<NamespaceTarget> {
-    let v: Value = serde_json::from_str(id.strip_prefix(NS_PREFIX)?).ok()?;
-    let a = v.as_array()?;
-    let db = a.first()?.as_str()?.to_string();
-    let coll = match a.get(1) {
-        Some(Value::Null) => None,
-        Some(Value::String(s)) => Some(s.clone()),
-        _ => return None,
-    };
-    Some(NamespaceTarget { db, coll })
-}
-
 const RECENT_LIMIT: usize = 5;
 const RECENT_COLL_PREFIX: &str = "recent:c:";
 
@@ -420,37 +375,13 @@ mod tests {
     }
 
     fn ns_items() -> Vec<PaletteItem> {
-        namespace_palette_items(
-            &[("shop".into(), vec!["orders".into(), "a.b".into()]), ("empty".into(), vec![])],
-            "DBs",
-            "Colls",
-        )
-    }
-
-    #[test]
-    fn namespace_items_collections_first() {
-        let got: Vec<(String, String, Option<String>)> = ns_items().into_iter().map(|i| (i.group, i.label, i.detail)).collect();
-        let row = |g: &str, l: &str, d: Option<&str>| (g.to_string(), l.to_string(), d.map(String::from));
-        assert_eq!(got, [row("Colls", "orders", Some("shop")), row("Colls", "a.b", Some("shop")), row("DBs", "shop", None), row("DBs", "empty", None)]);
-    }
-
-    #[test]
-    fn namespace_ids_round_trip() {
-        let it = ns_items();
-        assert_eq!(parse_namespace_id(&it[1].id), Some(NamespaceTarget { db: "shop".into(), coll: Some("a.b".into()) }));
-        assert_eq!(parse_namespace_id(&it[3].id), Some(NamespaceTarget { db: "empty".into(), coll: None }));
+        let item = |db: &str, c: &str| PaletteItem { id: format!("{db}.{c}"), label: c.into(), detail: Some(db.into()), keywords: Some(format!("{db}.{c}")), ..Default::default() };
+        vec![item("shop", "orders"), item("shop", "a.b")]
     }
 
     #[test]
     fn matches_full_dotted_namespace() {
         assert_eq!(filter_palette(&ns_items(), "shop.ord", PALETTE_LIMIT)[0].item.label, "orders");
-    }
-
-    #[test]
-    fn rejects_foreign_ids() {
-        assert_eq!(parse_namespace_id("query.run"), None);
-        assert_eq!(parse_namespace_id("ns:{bad"), None);
-        assert_eq!(parse_namespace_id("ns:[1,2]"), None);
     }
 
     fn he(id: &str, script: &str) -> RecentQuery {

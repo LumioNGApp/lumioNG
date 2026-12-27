@@ -51,12 +51,36 @@ fn to_explain_stage(stage: &Map<String, Value>) -> ExplainStage {
     }
 }
 
+/// A stage that reads through an index (or the clustered key).
+fn is_index_stage(name: &str) -> bool {
+    matches!(name, "IXSCAN" | "CLUSTERED_IXSCAN" | "COUNT_SCAN" | "DISTINCT_SCAN") || name.starts_with("EXPRESS_")
+}
+
+/// The stages of a slot-based plan: `queryPlan` names them the usual way but carries no counters
+/// (the execution tree has engine-level names), so the totals go to the stage they belong to.
+fn slot_plan_stages(plan: &Map<String, Value>, stats: &Map<String, Value>) -> (Vec<ExplainStage>, Option<String>) {
+    let (mut stages, index_name) = flatten_execution_stages(Some(plan));
+    let scans = stages.iter().filter(|s| is_index_stage(&s.name)).count();
+    for s in &mut stages {
+        match s.name.as_str() {
+            "COLLSCAN" | "FETCH" => s.docs_examined = num(stats, "totalDocsExamined"),
+            n if scans == 1 && is_index_stage(n) => s.keys_examined = num(stats, "totalKeysExamined"),
+            _ => {}
+        }
+    }
+    if let Some(root) = stages.last_mut() {
+        root.n_returned = num(stats, "nReturned");
+        root.execution_time_ms = num(stats, "executionTimeMillis");
+    }
+    (stages, index_name)
+}
+
 fn walk(stage: &Map<String, Value>, stages: &mut Vec<ExplainStage>, index_name: &mut Option<String>) {
     stages.push(to_explain_stage(stage));
-    if index_name.is_none() && stage_name(stage) == "IXSCAN" {
-        if let Some(n) = stage.get("indexName").and_then(Value::as_str) {
-            *index_name = Some(n.to_string());
-        }
+    let name = stage_name(stage);
+    if index_name.is_none() && is_index_stage(&name) {
+        let on_id = name.contains("CLUSTERED");
+        *index_name = stage.get("indexName").and_then(Value::as_str).map(str::to_string).or_else(|| on_id.then(|| "_id".into()));
     }
     if let Some(input) = stage.get("inputStage").and_then(Value::as_object) {
         walk(input, stages, index_name);
@@ -91,19 +115,22 @@ fn empty_summary() -> ExplainSummary {
 }
 
 fn build_summary(
-    exec_root: Option<&Map<String, Value>>,
+    planner: Option<&Value>,
     execution_stats: &Map<String, Value>,
     trailing: Vec<ExplainStage>,
 ) -> ExplainSummary {
-    let (mut stages, index_name) = flatten_execution_stages(exec_root);
+    let slot_plan = planner.and_then(|p| p.get("winningPlan")).and_then(|w| w.get("queryPlan")).and_then(Value::as_object);
+    let (mut stages, index_name) = match slot_plan {
+        Some(plan) => slot_plan_stages(plan, execution_stats),
+        None => flatten_execution_stages(execution_stats.get("executionStages").and_then(Value::as_object)),
+    };
     if stages.is_empty() {
         return empty_summary();
     }
     let examined = num(execution_stats, "totalDocsExamined");
     let returned = num(execution_stats, "nReturned");
-    let has = |n: &str| stages.iter().any(|s| s.name == n);
-    let collscan = has("COLLSCAN");
-    let is_ixscan = !collscan && has("IXSCAN");
+    let collscan = stages.iter().any(|s| s.name == "COLLSCAN");
+    let is_ixscan = !collscan && stages.iter().any(|s| is_index_stage(&s.name));
     let inefficient = is_ixscan
         && matches!((examined, returned), (Some(e), Some(r)) if e > INEFFICIENT_MIN_DOCS_EXAMINED && e > r * INEFFICIENT_RATIO);
     let verdict = if collscan {
@@ -133,17 +160,19 @@ pub fn summarize_explain(raw: &Value) -> ExplainSummary {
     // find-shape: queryPlanner + executionStats at the top level.
     if doc.contains_key("queryPlanner") {
         let Some(stats) = doc.get("executionStats").and_then(Value::as_object) else { return empty_summary() };
-        return build_summary(stats.get("executionStages").and_then(Value::as_object), stats, Vec::new());
+        return build_summary(doc.get("queryPlanner"), stats, Vec::new());
     }
     // aggregate-shape: the first `$cursor` element carries the stats; later ones are pipeline stages.
     if let Some(arr) = doc.get("stages").and_then(Value::as_array) {
         let mut cursor_stats: Option<&Map<String, Value>> = None;
+        let mut planner = None;
         let mut trailing = Vec::new();
         for stage in arr.iter().filter_map(Value::as_object) {
             let cursor = stage.get("$cursor").and_then(Value::as_object);
             if let (Some(c), None) = (cursor, cursor_stats) {
                 // JS: `cursorExecutionStats = asObj(...)` may stay null and a later $cursor retries.
                 cursor_stats = c.get("executionStats").and_then(Value::as_object);
+                planner = c.get("queryPlanner");
                 continue;
             }
             if cursor_stats.is_some() {
@@ -159,7 +188,7 @@ pub fn summarize_explain(raw: &Value) -> ExplainSummary {
             }
         }
         if let Some(stats) = cursor_stats {
-            return build_summary(stats.get("executionStages").and_then(Value::as_object), stats, trailing);
+            return build_summary(planner, stats, trailing);
         }
     }
     empty_summary()
@@ -248,21 +277,15 @@ impl ExplainAdvice {
     }
 }
 
-const RESHAPING: &[&str] = &["$group", "$project", "$unwind", "$addFields", "$set", "$lookup", "$replaceRoot"];
-
-/// Concrete things to try, most useful first. `pipeline_stage_names` = the pipeline's operator
-/// names in order (only names were used by 0.6.0), `None` for a find.
-pub fn explain_advice<S: AsRef<str>>(s: &ExplainSummary, pipeline_stage_names: Option<&[S]>) -> Vec<ExplainAdvice> {
+/// Concrete things to try, most useful first. `match_can_move`: the explained pipeline has a
+/// `$match` that gives the same result earlier ([`crate::stage_forms::movable_match`]).
+pub fn explain_advice(s: &ExplainSummary, match_can_move: bool) -> Vec<ExplainAdvice> {
     let mut out = Vec::new();
     if matches!(s.verdict, ExplainVerdict::Collscan | ExplainVerdict::IxscanInefficient) {
         out.push(ExplainAdvice::CreateIndex);
     }
-    if let Some(p) = pipeline_stage_names {
-        if let Some(first) = p.iter().position(|n| RESHAPING.contains(&n.as_ref())) {
-            if p[first + 1..].iter().any(|n| n.as_ref() == "$match") {
-                out.push(ExplainAdvice::MoveMatchFirst);
-            }
-        }
+    if match_can_move {
+        out.push(ExplainAdvice::MoveMatchFirst);
     }
     if s.stages.iter().any(|st| st.name == "SORT") {
         out.push(ExplainAdvice::InMemorySort);
@@ -461,7 +484,7 @@ mod tests {
     fn advice_index_match_after_group_in_memory_sort() {
         let s = summarize_explain(&agg_explain());
         let keys = |a: Vec<ExplainAdvice>| a.into_iter().map(ExplainAdvice::key).collect::<Vec<_>>();
-        assert_eq!(keys(explain_advice(&s, Some(&["$group", "$match"]))), ["create_index", "move_match_first"]);
+        assert_eq!(keys(explain_advice(&s, true)), ["create_index", "move_match_first"]);
         let mut sorted = ExplainSummary { verdict: ExplainVerdict::Ixscan, ..s };
         sorted.stages.push(ExplainStage {
             name: "SORT".into(),
@@ -470,6 +493,39 @@ mod tests {
             keys_examined: None,
             execution_time_ms: Some(1.0),
         });
-        assert_eq!(keys(explain_advice::<&str>(&sorted, None)), ["in_memory_sort"]);
+        assert_eq!(keys(explain_advice(&sorted, false)), ["in_memory_sort"]);
+    }
+}
+
+#[cfg(test)]
+mod engine_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn express_plans_use_an_index() {
+        let s = summarize_explain(&json!({ "queryPlanner": { "winningPlan": {} }, "executionStats": {
+            "nReturned": 1, "totalDocsExamined": 1, "executionTimeMillis": 0,
+            "executionStages": { "stage": "EXPRESS_IXSCAN", "indexName": "sku_1", "nReturned": 1 }
+        } }));
+        assert_eq!((s.verdict, s.index_name.as_deref()), (ExplainVerdict::Ixscan, Some("sku_1")));
+        let s = summarize_explain(&json!({ "queryPlanner": {}, "executionStats": {
+            "nReturned": 1, "totalDocsExamined": 1, "executionStages": { "stage": "EXPRESS_CLUSTERED_IXSCAN" }
+        } }));
+        assert_eq!((s.verdict, s.index_name.as_deref()), (ExplainVerdict::Ixscan, Some("_id")));
+    }
+
+    #[test]
+    fn slot_based_plans_are_read_from_the_query_plan() {
+        let explain = |plan: Value| json!({ "explainVersion": "2", "queryPlanner": { "winningPlan": { "queryPlan": plan, "slotBasedPlan": {} } },
+            "executionStats": { "nReturned": 3, "totalDocsExamined": 900, "totalKeysExamined": 900, "executionTimeMillis": 7,
+                "executionStages": { "stage": "mgroup", "inputStage": { "stage": "scan" } } } });
+        let s = summarize_explain(&explain(json!({ "stage": "GROUP", "inputStage": { "stage": "COLLSCAN" } })));
+        assert_eq!(s.verdict, ExplainVerdict::Collscan);
+        assert_eq!(s.stages.iter().map(|x| x.name.as_str()).collect::<Vec<_>>(), ["COLLSCAN", "GROUP"]);
+        assert_eq!((s.stages[0].docs_examined, s.stages[1].n_returned), (Some(900.0), Some(3.0)));
+        let s = summarize_explain(&explain(json!({ "stage": "GROUP", "inputStage": { "stage": "FETCH", "inputStage": { "stage": "IXSCAN", "indexName": "a_1" } } })));
+        assert_eq!(s.index_name.as_deref(), Some("a_1"));
+        assert_eq!(s.stages[0].keys_examined, Some(900.0));
     }
 }

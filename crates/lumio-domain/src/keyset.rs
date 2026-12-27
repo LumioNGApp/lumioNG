@@ -31,7 +31,7 @@ pub enum PageFetchPlan {
     Skip { skip: usize },
 }
 
-/// Direction of a pure `_id` ordering (empty sort = server default `{_id:1}`); `None` otherwise.
+/// Direction of a pure `_id` ordering (empty sort: the grid asks for `{_id:1}`); `None` otherwise.
 pub fn keyset_sort_dir(sort: &[SortKey]) -> Option<SortDir> {
     match sort {
         [] => Some(SortDir::Asc),

@@ -40,12 +40,29 @@ fn batch_ext_len(name: &str) -> Option<usize> {
     [".jsonl", ".json", ".bson", ".csv"].iter().find(|e| lower.ends_with(*e)).map(|e| e.len())
 }
 
+/// `%2F` → `/`: exports and `mongodump` percent-encode what a file name cannot hold.
+fn percent_decode(name: &str) -> String {
+    let mut out = Vec::with_capacity(name.len());
+    let mut rest = name.as_bytes();
+    while let [b, tail @ ..] = rest {
+        let hex = |i: usize| tail.get(i).and_then(|c| (*c as char).to_digit(16));
+        if let (b'%', Some(h), Some(l)) = (b, hex(0), hex(1)) {
+            out.push((h * 16 + l) as u8);
+            rest = &tail[2..];
+        } else {
+            out.push(*b);
+            rest = tail;
+        }
+    }
+    String::from_utf8(out).unwrap_or_else(|_| name.to_string())
+}
+
 /// `orders.bson` → `orders`, `logs.2024.jsonl` → `logs.2024` (only the format extension goes).
 pub fn collection_name_from_file(path: &str) -> String {
     let name = file_name_of(path);
     match batch_ext_len(name) {
-        Some(n) => name[..name.len() - n].to_string(),
-        None => name.to_string(),
+        Some(n) => percent_decode(&name[..name.len() - n]),
+        None => percent_decode(name),
     }
 }
 
@@ -132,6 +149,7 @@ mod tests {
     #[test]
     fn drops_the_directory_and_only_the_format_extension() {
         assert_eq!(collection_name_from_file("/dump/shop/orders.bson"), "orders");
+        assert_eq!(collection_name_from_file("/dump/shop/a%2Fb%3Ac 100%.bson"), "a/b:c 100%");
         assert_eq!(collection_name_from_file("C:\\data\\logs.2024.JSONL"), "logs.2024");
         assert_eq!(collection_name_from_file("users.csv"), "users");
     }

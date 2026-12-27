@@ -1,9 +1,7 @@
-//! Row selection: index ranges, `_id`-based filters, id resolution, click semantics.
+//! Row selection: index ranges, `_id`-based filters, click semantics.
 //! Port of `selection.ts`. Row indices index the page's `docs`.
 use std::collections::{BTreeSet, HashSet};
 
-use crate::doc::Doc;
-use crate::docid::id_json;
 
 /// Inclusive ascending range between `a` and `b`, order-independent.
 pub fn range_between(a: usize, b: usize) -> Vec<usize> {
@@ -14,21 +12,6 @@ pub fn range_between(a: usize, b: usize) -> Vec<usize> {
 pub fn id_in_filter<S: AsRef<str>>(id_jsons: &[S]) -> String {
     let ids: Vec<&str> = id_jsons.iter().map(AsRef::as_ref).collect();
     format!(r#"{{"_id":{{"$in":[{}]}}}}"#, ids.join(","))
-}
-
-/// `_id` ExtJSON of each row, in iteration order; `None` as soon as a row has no `_id`
-/// (or is out of range).
-pub fn resolve_ids(docs: &[Doc], rows: impl IntoIterator<Item = usize>) -> Option<Vec<String>> {
-    rows.into_iter().map(|r| docs.get(r).and_then(id_json)).collect()
-}
-
-/// Rows a right-click action applies to: the whole selection when the menu row is in it (or no
-/// menu is open), otherwise just the menu row.
-pub fn effective_rows(menu_row: Option<usize>, selected: &BTreeSet<usize>) -> Vec<usize> {
-    match menu_row {
-        Some(r) if !selected.contains(&r) => vec![r],
-        _ => selected.iter().copied().collect(),
-    }
 }
 
 /// Selected rows plus the shift-click anchor.
@@ -74,18 +57,9 @@ pub fn click_row_selection(
     RowSelection { selected: BTreeSet::from([row]), anchor: Some(row) }
 }
 
-/// Right-click outside the selection replaces it with that row; inside it, keeps it.
-pub fn select_for_menu(current: &RowSelection, row: usize) -> RowSelection {
-    if current.selected.contains(&row) {
-        return current.clone();
-    }
-    RowSelection { selected: BTreeSet::from([row]), anchor: Some(row) }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
 
     fn set(v: &[usize]) -> BTreeSet<usize> {
         v.iter().copied().collect()
@@ -124,42 +98,6 @@ mod tests {
         assert!(serde_json::from_str::<serde_json::Value>(&f).is_ok());
     }
 
-    fn docs() -> Vec<Doc> {
-        [json!({"_id": {"$oid": "a"}}), json!({"_id": {"$oid": "b"}}), json!({"x": 1})]
-            .into_iter()
-            .map(|v| v.as_object().unwrap().clone())
-            .collect()
-    }
-    #[test]
-    fn resolve_in_order() {
-        assert_eq!(resolve_ids(&docs(), [0, 1]), Some(vec![r#"{"$oid":"a"}"#.into(), r#"{"$oid":"b"}"#.into()]));
-    }
-    #[test]
-    fn resolve_missing() {
-        assert_eq!(resolve_ids(&docs(), [0, 2]), None);
-    }
-    #[test]
-    fn resolve_accepts_set() {
-        assert_eq!(resolve_ids(&docs(), set(&[1])), Some(vec![r#"{"$oid":"b"}"#.into()]));
-    }
-    #[test]
-    fn resolve_empty() {
-        assert_eq!(resolve_ids(&docs(), []), Some(vec![]));
-    }
-
-    #[test]
-    fn effective_no_menu() {
-        assert_eq!(effective_rows(None, &set(&[1, 2])), [1, 2]);
-    }
-    #[test]
-    fn effective_menu_in_selection() {
-        assert_eq!(effective_rows(Some(0), &set(&[0, 2])), [0, 2]);
-    }
-    #[test]
-    fn effective_menu_outside() {
-        assert_eq!(effective_rows(Some(3), &set(&[0, 2])), [3]);
-    }
-
     #[test]
     fn plain_click() {
         assert_eq!(click_row_selection(&sel(&[], None), 2, PLAIN, None), sel(&[2], Some(2)));
@@ -187,15 +125,5 @@ mod tests {
     #[test]
     fn shift_range_limited_to_visible() {
         assert_eq!(click_row_selection(&sel(&[1], Some(1)), 4, SHIFT, Some(&[1, 4])).selected, set(&[1, 4]));
-    }
-
-    #[test]
-    fn menu_outside_replaces() {
-        assert_eq!(select_for_menu(&sel(&[1, 2], Some(1)), 5), sel(&[5], Some(5)));
-    }
-    #[test]
-    fn menu_inside_keeps() {
-        let current = sel(&[1, 2, 3], Some(1));
-        assert_eq!(select_for_menu(&current, 2), current);
     }
 }

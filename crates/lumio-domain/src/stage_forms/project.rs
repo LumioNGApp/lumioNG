@@ -36,8 +36,8 @@ pub fn parse_project(body: &Value, allow_flags: bool) -> Option<ProjectModel> {
             out.push(ProjectEntry { field, mode: ProjectMode::Include, value: None });
         } else if allow_flags && n == Some(0.0) {
             out.push(ProjectEntry { field, mode: ProjectMode::Exclude, value: None });
-        } else if let Some(rest) = v.as_str().and_then(|s| s.strip_prefix('$')) {
-            out.push(ProjectEntry { field, mode: ProjectMode::Rename, value: Some(rest.to_string()) });
+        } else if let Some(path) = super::field_path(v) {
+            out.push(ProjectEntry { field, mode: ProjectMode::Rename, value: Some(path) });
         } else {
             // a nested plain object that is not an operator expression ({a: {b: 1}}) is a sub-projection
             if let Some(inner) = v.as_object() {

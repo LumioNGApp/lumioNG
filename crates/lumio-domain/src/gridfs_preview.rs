@@ -64,17 +64,6 @@ pub fn base64_to_utf8_text(b64: &str) -> Option<String> {
     Some(String::from_utf8_lossy(bytes).into_owned())
 }
 
-/// A concrete image MIME type for display (`image/*` is not usable): MIME-shaped `content_type`,
-/// else by extension, else `application/octet-stream`.
-pub fn image_mime_type(filename: Option<&str>, content_type: Option<&str>) -> String {
-    if let Some(ct) = content_type.map(str::to_lowercase).filter(|c| c.starts_with("image/")) {
-        return ct;
-    }
-    ext_of(filename)
-        .and_then(|e| IMAGE_EXT_MIME.iter().find(|(x, _)| *x == e).map(|(_, m)| (*m).to_string()))
-        .unwrap_or_else(|| "application/octet-stream".into())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -118,20 +107,4 @@ mod tests {
         assert_eq!(base64_to_utf8_text("!!"), None);
     }
 
-    #[test]
-    fn image_mime_types() {
-        assert_eq!(image_mime_type(Some("x"), Some("image/png")), "image/png");
-        for (f, m) in [
-            ("photo.jpg", "image/jpeg"),
-            ("photo.jpeg", "image/jpeg"),
-            ("photo.png", "image/png"),
-            ("photo.gif", "image/gif"),
-            ("photo.webp", "image/webp"),
-            ("photo.bmp", "image/bmp"),
-            ("icon.svg", "image/svg+xml"),
-        ] {
-            assert_eq!(image_mime_type(Some(f), None), m);
-        }
-        assert_eq!(image_mime_type(Some("mystery"), None), "application/octet-stream");
-    }
 }

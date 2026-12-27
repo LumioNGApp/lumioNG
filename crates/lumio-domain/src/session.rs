@@ -24,6 +24,11 @@ pub fn alloc_color<S: AsRef<str>>(used_colors: &[S]) -> &'static str {
         .unwrap_or(SESSION_COLORS[used_colors.len() % SESSION_COLORS.len()])
 }
 
+/// The saved connection a session id names (`None` for an ad-hoc session).
+pub fn saved_conn_id(session: &str) -> Option<u32> {
+    session.strip_prefix("conn:")?.parse().ok()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -31,6 +36,8 @@ mod tests {
     #[test]
     fn builds_stable_ids() {
         assert_eq!(saved_session_id(7), "conn:7");
+        assert_eq!(saved_conn_id("conn:7"), Some(7));
+        assert_eq!(saved_conn_id(&adhoc_session_id(7)), None);
         assert_eq!(adhoc_session_id(2), "adhoc:2");
     }
     #[test]

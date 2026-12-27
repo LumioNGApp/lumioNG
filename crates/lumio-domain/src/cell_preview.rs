@@ -109,13 +109,8 @@ fn local_date_time(iso: &str, offset_minutes: &dyn Fn(i64) -> i32) -> Option<Str
     Some(format!("{y}-{mo:02}-{d:02} {h:02}:{mi:02}"))
 }
 
-/// Preview with dates shown in UTC. `value: None` = missing field.
-pub fn preview_cell(value: Option<&Value>, max: usize) -> CellPreview {
-    preview_cell_local(value, max, &|_| 0)
-}
-
 /// Preview with dates in local time. The legacy app used the browser's time zone; here the
-/// caller supplies `offset_minutes(epoch_ms)` (minutes east of UTC, DST-aware if it likes).
+/// caller supplies `offset_minutes(epoch_ms)` (minutes east of UTC, DST-aware if it likes). `value: None` = missing field.
 pub fn preview_cell_local(value: Option<&Value>, max: usize, offset_minutes: &dyn Fn(i64) -> i32) -> CellPreview {
     let Some(value) = value else {
         return CellPreview { text: "—".into(), kind: None, title: None, align: Align::Left };
@@ -149,6 +144,10 @@ pub fn preview_cell_local(value: Option<&Value>, max: usize, offset_minutes: &dy
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preview_cell(value: Option<&Value>, max: usize) -> CellPreview {
+        preview_cell_local(value, max, &|_| 0)
+    }
     use serde_json::json;
 
     fn p(v: &Value) -> CellPreview {

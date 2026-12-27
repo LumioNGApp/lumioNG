@@ -227,21 +227,6 @@ pub fn followable_value<'a>(path: &str, value: Option<&'a Value>) -> Option<&'a 
     }
 }
 
-/// For the `g` key: the preferred column when it is followable, else the first followable column.
-pub fn first_followable<'d, D: ?Sized, S: AsRef<str>>(
-    doc: &'d D,
-    paths: &[S],
-    get: impl Fn(&'d D, &str) -> Option<&'d Value>,
-    preferred: Option<&str>,
-) -> Option<(String, &'d Value)> {
-    let mut order: Vec<&str> = paths.iter().map(AsRef::as_ref).collect();
-    if let Some(p) = preferred.filter(|p| order.contains(p)) {
-        order.retain(|x| *x != p);
-        order.insert(0, p);
-    }
-    order.into_iter().find_map(|path| followable_value(path, get(doc, path)).map(|v| (path.to_string(), v)))
-}
-
 /// A field path without array indexes (`items.2.productId` → `items.productId`).
 pub fn normalize_ref_path(path: &str) -> String {
     path.split('.')
@@ -253,7 +238,6 @@ pub fn normalize_ref_path(path: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::doc::Doc;
     use serde_json::json;
 
     const OID: &str = "652f0a1b2c3d4e5f60718293";
@@ -414,21 +398,6 @@ mod tests {
         assert_eq!(followable_value("tagIds", Some(&json!([o, o]))), None);
         assert_eq!(followable_value("_id", Some(&o)), None);
         assert_eq!(followable_value("name", Some(&json!("abc"))), None);
-    }
-
-    #[test]
-    fn first_followable_prefers_clicked_column() {
-        let o = json!({ "$oid": "652f1a9e0000000000000c41" });
-        let doc: Doc = json!({ "_id": o, "name": "x", "customerId": o, "productId": o }).as_object().unwrap().clone();
-        fn get<'a>(d: &'a Doc, p: &str) -> Option<&'a Value> {
-            d.get(p)
-        }
-        let path = |paths: &[&str], pref| first_followable(&doc, paths, get, pref).map(|(p, _)| p);
-        assert_eq!(path(&["_id", "name", "customerId", "productId"], None).as_deref(), Some("customerId"));
-        assert_eq!(path(&["_id", "name", "customerId", "productId"], Some("productId")).as_deref(), Some("productId"));
-        assert_eq!(path(&["_id", "name", "customerId"], Some("name")).as_deref(), Some("customerId"));
-        let only_id: Doc = json!({ "_id": o }).as_object().unwrap().clone();
-        assert_eq!(first_followable(&only_id, &["_id"], get, None), None);
     }
 
     #[test]

@@ -40,7 +40,7 @@ pub fn rebuild_number(kind: NumericKind, t: &str, prefer_bare: bool) -> RebuildR
     match kind {
         NumericKind::Int => {
             let n = js_to_number(t);
-            if !n.is_finite() || n.fract() != 0.0 || !(-2_147_483_648.0..=2_147_483_647.0).contains(&n) {
+            if t.trim().is_empty() || !n.is_finite() || n.fract() != 0.0 || !(-2_147_483_648.0..=2_147_483_647.0).contains(&n) {
                 return Err("err_number_int32");
             }
             Ok(json!({ "$numberInt": (n as i64).to_string() }))
@@ -89,6 +89,8 @@ mod tests {
     #[test]
     fn invalid_int() {
         assert_eq!(rebuild_number(Int, "abc", false), Err("err_number_int32"));
+        assert_eq!(rebuild_number(Int, "", false), Err("err_number_int32"), "an emptied field is not 0");
+        assert_eq!(rebuild_number(Int, "  ", false), Err("err_number_int32"));
         assert_eq!(rebuild_number(Int, "3000000000", false), Err("err_number_int32"));
         assert_eq!(rebuild_number(Int, "1.5", false), Err("err_number_int32"));
     }

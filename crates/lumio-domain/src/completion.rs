@@ -1,4 +1,4 @@
-//! Shared result shape of the editor completion sources (`query_complete`, `pipeline_complete`).
+//! Shared result shape of the editor completion sources (`query_complete`).
 //!
 //! Positions are CHAR offsets into the full editor text (what `lumio-editor` uses), never bytes.
 //! A host `CompletionSource` maps an item 1:1: `label`/`detail` as shown, `apply` inserted over

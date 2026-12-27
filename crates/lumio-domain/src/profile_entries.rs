@@ -18,17 +18,6 @@ pub enum QueryKind {
 
 pub const QUERY_KINDS: [QueryKind; 3] = [QueryKind::Read, QueryKind::Write, QueryKind::Other];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Speed {
-    Fast,
-    Medium,
-    Slow,
-}
-
-/// Below FAST_MS a query reads as fast; from SLOW_MS on as slow.
-pub const FAST_MS: f64 = 100.0;
-pub const SLOW_MS: f64 = 1000.0;
-
 #[derive(Debug, Clone, PartialEq)]
 pub struct QueryEntry {
     pub seq: u64,
@@ -112,16 +101,6 @@ pub fn to_query_entry(raw: Doc, seq: u64, received_at: f64, size: usize) -> Quer
         ns,
         raw,
         size,
-    }
-}
-
-pub fn speed_of(millis: f64) -> Speed {
-    if millis >= SLOW_MS {
-        Speed::Slow
-    } else if millis >= FAST_MS {
-        Speed::Medium
-    } else {
-        Speed::Fast
     }
 }
 
@@ -331,8 +310,7 @@ mod tests {
     }
 
     #[test]
-    fn grades_durations() {
-        assert_eq!([speed_of(5.0), speed_of(100.0), speed_of(999.0), speed_of(1000.0)], [Speed::Fast, Speed::Medium, Speed::Medium, Speed::Slow]);
+    fn formats_durations() {
         assert_eq!(
             [format_millis(0.0), format_millis(340.0), format_millis(1460.0), format_millis(12_345.0)],
             ["0 ms", "340 ms", "1.5 s", "12 s"]

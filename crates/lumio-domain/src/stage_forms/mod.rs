@@ -19,7 +19,7 @@ pub mod simple;
 
 use serde_json::Value;
 
-pub use assist::{expand_template, next_steps, stage_warnings, Stage, StageWarning, Step, TemplateId, STAGE_CATEGORIES};
+pub use assist::{expand_template, movable_match, next_steps, stage_warnings, Stage, StageWarning, Step, TemplateId, STAGE_CATEGORIES};
 pub use deep_equal_ordered::deep_equal_ordered;
 pub use group::{Accumulator, GroupModel, GroupOp};
 pub use project::{ProjectEntry, ProjectMode, ProjectModel};

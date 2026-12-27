@@ -15,14 +15,6 @@ pub struct AppInfo {
     pub ui: Option<String>,
 }
 
-/// Public repository.
-pub const REPO_URL: &str = "https://github.com/LumioNGApp/lumioNG";
-/// The link text, without the scheme.
-pub const REPO_LABEL: &str = "github.com/LumioNGApp/lumioNG";
-/// Donation pages.
-pub const KOFI_URL: &str = "https://ko-fi.com/ngxxxx";
-pub const SPONSOR_URL: &str = "https://github.com/sponsors/NGxxxx";
-
 /// "Windows · x64".
 pub fn platform_label(os: &str, arch: &str) -> String {
     let os = match os {
@@ -60,11 +52,6 @@ mod tests {
         assert_eq!(platform_label("windows", "x86_64"), "Windows · x64");
         assert_eq!(platform_label("macos", "aarch64"), "macOS · ARM64");
         assert_eq!(platform_label("freebsd", "riscv64"), "freebsd · riscv64");
-    }
-
-    #[test]
-    fn repo_label_is_url_without_scheme() {
-        assert_eq!(REPO_URL.strip_prefix("https://"), Some(REPO_LABEL));
     }
 
     #[test]

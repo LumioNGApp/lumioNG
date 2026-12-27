@@ -38,7 +38,8 @@ pub struct ParsedMetadataBundle {
 pub fn parse_metadata_bundle(bundle_json: &str) -> Option<ParsedMetadataBundle> {
     let b: Value = serde_json::from_str(bundle_json).ok()?;
     let indexes = b.get("indexes").filter(|v| v.is_array())?;
-    let opts = b.get("options").and_then(|o| o.get("options"));
+    // Ours nests a listCollections entry ({options:{…}}); mongodump writes the options directly.
+    let opts = b.get("options").map(|o| o.get("options").filter(|v| v.is_object()).unwrap_or(o));
     let s = |k: &str, default: &str| opts.and_then(|o| o.get(k)).and_then(Value::as_str).unwrap_or(default).to_string();
     Some(ParsedMetadataBundle {
         indexes_json: stringify(indexes),
@@ -84,6 +85,18 @@ mod tests {
         assert_eq!(parsed.validator_json, None);
         assert_eq!(parsed.validation_level, "strict");
         assert_eq!(parsed.validation_action, "error");
+    }
+
+    #[test]
+    fn reads_the_validator_of_a_mongodump_file() {
+        let dump = json!({
+            "options": { "validator": { "status": { "$exists": true } }, "validationLevel": "moderate", "validationAction": "warn" },
+            "indexes": [{ "v": { "$numberInt": "2" }, "key": { "_id": { "$numberInt": "1" } }, "name": "_id_" }],
+            "uuid": "0a1b", "collectionName": "orders", "type": "collection"
+        });
+        let parsed = parse_metadata_bundle(&dump.to_string()).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&parsed.validator_json.unwrap()).unwrap(), json!({ "status": { "$exists": true } }));
+        assert_eq!((parsed.validation_level.as_str(), parsed.validation_action.as_str()), ("moderate", "warn"));
     }
 
     #[test]

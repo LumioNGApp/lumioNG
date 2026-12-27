@@ -28,13 +28,6 @@ pub fn skip_for(page: usize, size: usize) -> usize {
     page.saturating_sub(1) * size
 }
 
-/// The rows of `page` out of an already materialized list.
-pub fn page_slice<T>(rows: &[T], page: usize, size: usize) -> &[T] {
-    let start = skip_for(page, size).min(rows.len());
-    let end = start.saturating_add(size).min(rows.len());
-    &rows[start..end]
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -86,21 +79,4 @@ mod tests {
         assert_eq!(skip_for(3, 50), 100);
     }
 
-    const ROWS: [i32; 5] = [1, 2, 3, 4, 5];
-    #[test]
-    fn slice_first() {
-        assert_eq!(page_slice(&ROWS, 1, 2), [1, 2]);
-    }
-    #[test]
-    fn slice_middle() {
-        assert_eq!(page_slice(&ROWS, 2, 2), [3, 4]);
-    }
-    #[test]
-    fn slice_short_last() {
-        assert_eq!(page_slice(&ROWS, 3, 2), [5]);
-    }
-    #[test]
-    fn slice_past_end() {
-        assert!(page_slice(&ROWS, 4, 2).is_empty());
-    }
 }

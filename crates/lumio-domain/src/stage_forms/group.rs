@@ -66,6 +66,18 @@ fn last_segment(f: &str) -> &str {
 }
 
 /// `Some(None)` = `_id: null`; `None` = unsupported.
+/// Output names of the group-by fields: the last path segment, or the whole path with `_` where two
+/// fields end alike (`a.id` + `b.id` → `a_id`, `b_id`).
+fn by_names(by: &[String]) -> Vec<String> {
+    by.iter()
+        .map(|f| {
+            let last = last_segment(f);
+            let shared = by.iter().filter(|o| last_segment(o) == last).count() > 1;
+            if shared { f.replace('.', "_") } else { last.to_string() }
+        })
+        .collect()
+}
+
 fn parse_by(id: &Value) -> Option<Option<Vec<String>>> {
     if id.is_null() {
         return Some(None);
@@ -78,10 +90,8 @@ fn parse_by(id: &Value) -> Option<Option<Vec<String>>> {
     if o.len() < 2 {
         return None;
     }
-    o.iter()
-        .map(|(k, v)| field_path(v).filter(|f| last_segment(f) == k))
-        .collect::<Option<Vec<_>>>()
-        .map(Some)
+    let by = o.values().map(field_path).collect::<Option<Vec<_>>>()?;
+    by_names(&by).iter().eq(o.keys()).then_some(Some(by))
 }
 
 pub fn parse_group(body: &Value) -> Option<GroupModel> {
@@ -117,7 +127,7 @@ pub fn build_group(m: &GroupModel) -> Value {
         None | Some([]) => Value::Null,
         Some([one]) => Value::from(format!("${one}")),
         Some(many) => {
-            Value::Object(many.iter().map(|f| (last_segment(f).to_string(), Value::from(format!("${f}")))).collect())
+            Value::Object(by_names(many).into_iter().zip(many).map(|(k, f)| (k, Value::from(format!("${f}")))).collect())
         }
     };
     out.insert("_id".into(), id);

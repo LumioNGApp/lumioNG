@@ -125,9 +125,6 @@ fn preview_json(v: &Value, max: usize) -> String {
     }
 }
 
-/// Above this length, display text is truncated (display only; Copy/export use the original).
-pub const MAX_DISPLAY_LEN: usize = 10_000;
-
 /// Pretty-prints a string whose content is itself a JSON object/array, for read-only display; `None` otherwise.
 pub fn nested_json_pretty(s: &str) -> Option<String> {
     let t = s.trim();
@@ -201,6 +198,14 @@ pub fn is_encrypted_binary(v: &Value) -> bool {
         return false;
     };
     sub.trim_start_matches('0') == "6"
+}
+
+/// `xxxxxxxx-xxxx-…` for the base64 of exactly 16 bytes.
+pub fn uuid_text(b64: &str) -> Option<String> {
+    use base64::Engine as _;
+    let b = base64::engine::general_purpose::STANDARD.decode(b64).ok().filter(|b| b.len() == 16)?;
+    let h: String = b.iter().map(|x| format!("{x:02x}")).collect();
+    Some(format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..]))
 }
 
 /// Readable one-line summary of a BinData value for the document form's field tree: subtype (with
@@ -383,6 +388,8 @@ mod tests {
     }
 
     // describe("truncateForDisplay")
+    const MAX_DISPLAY_LEN: usize = 10_000;
+
     #[test]
     fn truncate_leaves_short_text_unchanged() {
         assert_eq!(truncate_for_display("hello", MAX_DISPLAY_LEN), "hello");

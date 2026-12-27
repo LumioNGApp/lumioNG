@@ -65,9 +65,42 @@ pub fn build_targets(databases: &[PickDb], checked: &HashSet<String>) -> Vec<Exp
         .collect()
 }
 
-/// Output file basename for one collection.
-pub fn export_file_name(db: &str, coll: &str, ext: &str) -> String {
-    format!("{db}.{coll}.{ext}")
+/// Characters some file system refuses or reads specially (`:` names a hidden stream on Windows).
+fn unsafe_in_file_name(c: char) -> bool {
+    c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' | '%')
+}
+
+/// Database text as a safe part of a file name, percent-encoded as `mongodump` does.
+pub fn safe_file_name(name: &str) -> String {
+    let mut out = String::new();
+    for c in name.chars() {
+        if unsafe_in_file_name(c) {
+            let mut buf = [0; 4];
+            c.encode_utf8(&mut buf).bytes().for_each(|b| out.push_str(&format!("%{b:02X}")));
+        } else {
+            out.push(c);
+        }
+    }
+    // Windows device names are reserved whatever follows the dot.
+    let stem = out.split('.').next().unwrap_or("").to_ascii_lowercase();
+    let numbered = |p: &str| stem.strip_prefix(p).is_some_and(|n| n.len() == 1 && n.as_bytes()[0].is_ascii_digit());
+    if matches!(stem.as_str(), "con" | "prn" | "aux" | "nul") || numbered("com") || numbered("lpt") {
+        out.insert(0, '_');
+    }
+    out
+}
+
+/// Output file basenames of the targets, all different even where case does not count.
+pub fn export_file_names(targets: &[ExportTarget], ext: &str) -> Vec<String> {
+    let mut used = HashSet::new();
+    targets
+        .iter()
+        .map(|t| {
+            let base = safe_file_name(&format!("{}.{}", t.db, t.coll));
+            let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}~{n}") }).find(|n| used.insert(n.to_lowercase()));
+            format!("{}.{ext}", name.unwrap_or(base))
+        })
+        .collect()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -192,8 +225,10 @@ mod tests {
         assert!(build_targets(&dbs(), &HashSet::new()).is_empty());
     }
     #[test]
-    fn export_file_name_joins() {
-        assert_eq!(export_file_name("shop", "users", "json"), "shop.users.json");
+    fn export_file_names_are_safe_and_distinct() {
+        let t = |db: &str, coll: &str| ExportTarget { db: db.into(), coll: coll.into() };
+        let targets = [t("shop", "users"), t("shop", "Users"), t("shop", "a:b/c%"), t("con", "x"), t("d", "đơn")];
+        assert_eq!(export_file_names(&targets, "json"), ["shop.users.json", "shop.Users~2.json", "shop.a%3Ab%2Fc%25.json", "_con.x.json", "d.đơn.json"]);
     }
 
     fn row(done: u64, total: Option<u64>) -> ProgressRow {

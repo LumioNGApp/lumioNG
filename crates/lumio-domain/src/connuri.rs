@@ -44,8 +44,6 @@ string_enum!(
 );
 string_enum!(OidcEnvironment { Azure => "azure", Gcp => "gcp", K8s => "k8s" });
 
-pub const OIDC_ENVIRONMENTS: [OidcEnvironment; 3] = [OidcEnvironment::Azure, OidcEnvironment::Gcp, OidcEnvironment::K8s];
-
 /// Whether the workload environment takes a TOKEN_RESOURCE (k8s reads its own token file).
 pub fn oidc_needs_resource(env: Option<OidcEnvironment>) -> bool {
     matches!(env, Some(OidcEnvironment::Azure | OidcEnvironment::Gcp))
@@ -262,7 +260,9 @@ pub fn parse_uri(uri: &str) -> ParsedUri {
         Some(q) => (&rest[..q], &rest[q + 1..]),
         None => (rest, ""),
     };
+    let mut path_db = "";
     if let Some(s) = rest.find('/') {
+        path_db = &rest[s + 1..];
         rest = &rest[..s];
     }
 
@@ -301,18 +301,19 @@ pub fn parse_uri(uri: &str) -> ParsedUri {
             continue;
         }
         let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-        match k {
-            "authSource" => auth_source = safe_decode(v),
-            "replicaSet" => replica_set = safe_decode(v),
-            "tls" => tls = v == "true",
-            "authMechanism" => auth_mechanism = safe_decode(v),
-            "tlsCertificateKeyFile" => tls_certificate_key_file = safe_decode(v),
-            "tlsCertificateKeyFilePassword" => cert_key_password = safe_decode(v),
-            "authMechanismProperties" => mech_props = v,
-            "proxyHost" => proxy_host = safe_decode(v),
-            "proxyPort" => proxy_port = parse_int(v),
-            "proxyUsername" => proxy_user = safe_decode(v),
-            "proxyPassword" => proxy_password = safe_decode(v),
+        // Option names are case-insensitive.
+        match k.to_ascii_lowercase().as_str() {
+            "authsource" => auth_source = safe_decode(v),
+            "replicaset" => replica_set = safe_decode(v),
+            "tls" | "ssl" => tls = v == "true",
+            "authmechanism" => auth_mechanism = safe_decode(v),
+            "tlscertificatekeyfile" => tls_certificate_key_file = safe_decode(v),
+            "tlscertificatekeyfilepassword" => cert_key_password = safe_decode(v),
+            "authmechanismproperties" => mech_props = v,
+            "proxyhost" => proxy_host = safe_decode(v),
+            "proxyport" => proxy_port = parse_int(v),
+            "proxyusername" => proxy_user = safe_decode(v),
+            "proxypassword" => proxy_password = safe_decode(v),
             _ => leftover.push(pair.to_string()),
         }
     }
@@ -326,6 +327,11 @@ pub fn parse_uri(uri: &str) -> ParsedUri {
         _ => auth_method,
     };
 
+    // The server authenticates against the URI's database when no authSource is given.
+    if auth_source.is_empty() && auth_method == AuthMethod::Password {
+        auth_source = safe_decode(path_db);
+    }
+
     // Mechanism properties: the ones this app edits become fields, any others stay in extraOptions.
     let (mut aws_session_token, mut gssapi_service_name, mut gssapi_service_realm, mut gssapi_canonicalize) =
         (String::new(), String::new(), String::new(), String::new());
@@ -338,8 +344,9 @@ pub fn parse_uri(uri: &str) -> ParsedUri {
                 Some((n, v)) => (n, safe_decode(v)),
                 None => (prop, String::new()),
             };
-            match (auth_method, name) {
-                (AuthMethod::Aws, "AWS_SESSION_TOKEN") => aws_session_token = val,
+            match (auth_method, name.to_ascii_uppercase().as_str()) {
+                // A secret whatever the mechanism: never kept in the plain options.
+                (_, "AWS_SESSION_TOKEN") => aws_session_token = val,
                 (AuthMethod::Kerberos, "SERVICE_NAME") => gssapi_service_name = val,
                 (AuthMethod::Kerberos, "SERVICE_REALM") => gssapi_service_realm = val,
                 (AuthMethod::Kerberos, "CANONICALIZE_HOST_NAME") => gssapi_canonicalize = val,
@@ -394,6 +401,24 @@ pub fn parse_uri(uri: &str) -> ParsedUri {
         proxy_password: non_empty(proxy_password),
         aws_session_token: non_empty(aws_session_token),
     }
+}
+
+/// Whether hand-written extra options hold a secret, which belongs in its own (protected) field.
+pub fn options_hold_secret(extra: &str) -> bool {
+    let lower = extra.to_ascii_lowercase();
+    let secret = |k: &str| matches!(k, "proxypassword" | "tlscertificatekeyfilepassword" | "sslclientcertificatekeypassword");
+    lower.split(['&', '?']).any(|p| p.split_once('=').is_some_and(|(k, v)| !v.is_empty() && secret(trim(k)))) || lower.contains("aws_session_token:")
+}
+
+/// The options without the ones [`options_hold_secret`] is about.
+fn without_secret_options(extra: &str) -> String {
+    extra.split('&').filter(|p| !options_hold_secret(p)).collect::<Vec<_>>().join("&")
+}
+
+/// The profile's URI with every secret left out.
+pub fn public_uri(p: &ConnectionProfile) -> String {
+    let p = ConnectionProfile { extra_options: without_secret_options(&p.extra_options), ..p.clone() };
+    build_profile_uri(&p, "", "", &UriSecrets::default())
 }
 
 /// SSH and HTTP-proxy tunnels forward a single fixed host:port, so force a direct single-host
@@ -461,6 +486,16 @@ pub fn changed_field_count(before: &ConnectionProfile, after: &ConnectionProfile
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_uri_database_is_the_auth_source_unless_one_is_given() {
+        let source = |u: &str| parse_uri(u).profile.auth_source;
+        assert_eq!(source("mongodb://bob:pw@h/shop"), "shop");
+        assert_eq!(source("mongodb+srv://bob:pw@h/shop?w=majority"), "shop");
+        assert_eq!(source("mongodb://bob:pw@h/shop?authSource=admin"), "admin");
+        assert_eq!(source("mongodb://h/shop"), "", "no login, nothing to authenticate against");
+        assert_eq!(source("mongodb://bob:pw@h/"), "");
+    }
 
     fn base() -> ConnectionProfile {
         ConnectionProfile { host: "localhost".into(), port: Some(27017), ..Default::default() }
@@ -721,6 +756,14 @@ mod tests {
         assert_eq!(out.aws_session_token, s("tok/en="));
         assert_eq!(out.profile.extra_options, "");
     }
+    #[test]
+    fn option_names_match_in_any_case_so_secrets_never_stay_in_the_options() {
+        let out = parse_uri("mongodb://h/?PROXYHOST=p&proxypassword=s1&tlscertificatekeyfilepassword=s2&authmechanismproperties=aws_session_token:s3&foo=1");
+        assert_eq!(out.profile.extra_options, "foo=1");
+        assert_eq!((out.proxy_password.as_deref(), out.cert_key_password.as_str(), out.aws_session_token.as_deref()), (Some("s1"), "s2", Some("s3")));
+        assert!(options_hold_secret("a=1&ProxyPassword=x") && !options_hold_secret("proxyPassword=&appName=password"));
+    }
+
     #[test]
     fn keeps_unrelated_mechanism_properties_in_extra_options() {
         let out = parse_uri("mongodb://h/?authMechanism=MONGODB-AWS&authMechanismProperties=AWS_SESSION_TOKEN:t,OTHER:x");

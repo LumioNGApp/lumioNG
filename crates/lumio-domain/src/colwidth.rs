@@ -1,6 +1,6 @@
 //! Column widths (initial sizing, pinning) and horizontal virtualization. Port of `colwidth.ts`.
 //! Widths are logical pixels as `f32` (Slint lengths).
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use serde_json::Value;
 
@@ -52,30 +52,6 @@ pub fn compute_column_widths(fields: &[ColumnField], docs: &[Doc]) -> HashMap<St
         widths.insert(f.path.clone(), clamp_width(header_len.max(content_len) as f32 * CHAR_PX + PAD_PX));
     }
     widths
-}
-
-/// Sticky left offset of each pinned path; pinned columns render first, in display order, after the row-number column.
-pub fn pinned_offsets<S: AsRef<str>>(
-    paths: &[S],
-    widths: &HashMap<String, f32>,
-    pinned: &HashSet<String>,
-    rownum_w: f32,
-    fallback_w: f32,
-) -> HashMap<String, f32> {
-    let mut out = HashMap::new();
-    let mut left = rownum_w;
-    for p in paths.iter().map(AsRef::as_ref).filter(|p| pinned.contains(*p)) {
-        out.insert(p.to_string(), left);
-        left += widths.get(p).copied().unwrap_or(fallback_w);
-    }
-    out
-}
-
-/// Display order with pinned columns first; relative order kept on both sides.
-pub fn pinned_first<T: Clone>(cols: &[T], pinned: &HashSet<String>, path: impl Fn(&T) -> &str) -> Vec<T> {
-    let (mut front, back): (Vec<T>, Vec<T>) = cols.iter().cloned().partition(|c| pinned.contains(path(c)));
-    front.extend(back);
-    front
 }
 
 /// Rendered column range and the total width of the skipped columns on each side (spacers).
@@ -135,13 +111,6 @@ mod tests {
     fn typed(path: &str) -> ColumnField {
         ColumnField { path: path.into(), ty: Some(BsonType::String), ..Default::default() }
     }
-    fn map(pairs: &[(&str, f32)]) -> HashMap<String, f32> {
-        pairs.iter().map(|(k, v)| (k.to_string(), *v)).collect()
-    }
-    fn set(v: &[&str]) -> HashSet<String> {
-        v.iter().map(|s| s.to_string()).collect()
-    }
-
     // clampWidth
     #[test]
     fn clamp_below_min() {
@@ -186,36 +155,6 @@ mod tests {
         let mut d: Vec<Value> = (0..COLWIDTH_SAMPLE).map(|_| json!({"v": "x"})).collect();
         d.push(json!({"v": "y".repeat(300)}));
         assert_eq!(compute_column_widths(&[ColumnField::new("v")], &docs(d))["v"], MIN_COL_W);
-    }
-
-    // pinnedOffsets
-    #[test]
-    fn pinned_single_after_rownum() {
-        assert_eq!(pinned_offsets(&["a", "b", "c"], &map(&[("a", 100.0), ("b", 50.0)]), &set(&["b"]), 42.0, 160.0), map(&[("b", 42.0)]));
-    }
-    #[test]
-    fn pinned_second_offset() {
-        let w = map(&[("a", 100.0), ("b", 50.0), ("c", 70.0)]);
-        assert_eq!(pinned_offsets(&["a", "b", "c"], &w, &set(&["c", "a"]), 42.0, 160.0), map(&[("a", 42.0), ("c", 142.0)]));
-    }
-    #[test]
-    fn pinned_missing_width_fallback() {
-        assert_eq!(pinned_offsets(&["a", "b"], &map(&[]), &set(&["a", "b"]), 10.0, 160.0), map(&[("a", 10.0), ("b", 170.0)]));
-    }
-    #[test]
-    fn nothing_pinned() {
-        assert!(pinned_offsets(&["a"], &map(&[]), &set(&[]), 42.0, 160.0).is_empty());
-    }
-
-    // pinnedFirst
-    #[test]
-    fn pinned_first_moves_to_front() {
-        let cols = ["a", "b", "c", "d"];
-        assert_eq!(pinned_first(&cols, &set(&["c", "a"]), |c| c), ["a", "c", "b", "d"]);
-    }
-    #[test]
-    fn pinned_first_none_pinned() {
-        assert_eq!(pinned_first(&["a", "b"], &set(&[]), |c| c), ["a", "b"]);
     }
 
     // columnWindow

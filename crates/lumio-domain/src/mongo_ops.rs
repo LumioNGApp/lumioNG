@@ -32,6 +32,15 @@ pub const PIPELINE_STAGES: &[OpEntry] = &[
     e("$sortByCount", "group + count + sort"),
     e("$out", "write to a collection"),
     e("$merge", "merge into a collection"),
+    e("$bucketAuto", "group into even buckets"),
+    e("$unionWith", "append another collection"),
+    e("$graphLookup", "follow references recursively"),
+    e("$replaceWith", "alias of $replaceRoot"),
+    e("$setWindowFields", "compute over a window"),
+    e("$densify", "fill gaps in a sequence"),
+    e("$fill", "fill missing values"),
+    e("$geoNear", "sort by distance"),
+    e("$redact", "restrict by content"),
 ];
 
 /// Query/filter operators (inside a condition object, e.g. under `$match`).

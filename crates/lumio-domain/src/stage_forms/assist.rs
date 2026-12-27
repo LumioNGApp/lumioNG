@@ -19,10 +19,10 @@ fn st(name: &str, body: Value) -> Stage {
 
 /// The stage picker's grouping (key = i18n suffix), in the order people reach for them.
 pub const STAGE_CATEGORIES: &[(&str, &[&str])] = &[
-    ("filter", &["$match", "$sort", "$limit", "$skip", "$sample"]),
-    ("reshape", &["$project", "$addFields", "$set", "$unset", "$replaceRoot", "$unwind"]),
-    ("group", &["$group", "$sortByCount", "$count", "$bucket", "$facet"]),
-    ("join", &["$lookup"]),
+    ("filter", &["$match", "$sort", "$limit", "$skip", "$sample", "$geoNear", "$redact"]),
+    ("reshape", &["$project", "$addFields", "$set", "$unset", "$replaceRoot", "$replaceWith", "$unwind", "$fill", "$densify"]),
+    ("group", &["$group", "$sortByCount", "$count", "$bucket", "$bucketAuto", "$setWindowFields", "$facet"]),
+    ("join", &["$lookup", "$graphLookup", "$unionWith"]),
     ("output", &["$out", "$merge"]),
 ];
 
@@ -138,7 +138,88 @@ pub fn expand_template(id: TemplateId, args: &[(&str, &str)]) -> Vec<Stage> {
     }
 }
 
-const RESHAPE: &[&str] = &["$group", "$project", "$unwind", "$addFields", "$set", "$lookup"];
+/// Stages worth filtering before, that a filter may be able to move in front of.
+const RESHAPE: &[&str] = &["$project", "$unwind", "$addFields", "$set", "$lookup"];
+
+/// Fields a `$match` body tests; `None` when it holds anything that cannot be told (`$expr`, `$text`…).
+fn match_fields(body: &Value, out: &mut Vec<String>) -> Option<()> {
+    for (k, v) in body.as_object()? {
+        match k.as_str() {
+            "$and" | "$or" | "$nor" => {
+                for part in v.as_array()? {
+                    match_fields(part, out)?;
+                }
+            }
+            k if k.starts_with('$') => return None,
+            k => out.push(k.to_string()),
+        }
+    }
+    Some(())
+}
+
+/// `a` and `b` are the same path, or one contains the other (array positions do not matter).
+fn overlap(a: &str, b: &str) -> bool {
+    let named = |p: &str| p.split('.').filter(|s| !s.bytes().all(|b| b.is_ascii_digit())).collect::<Vec<_>>().join(".");
+    let (a, b) = (&named(a), &named(b));
+    let under = |x: &str, y: &str| x.strip_prefix(y).is_some_and(|r| r.is_empty() || r.starts_with('.'));
+    under(a, b) || under(b, a)
+}
+
+/// Whether a filter on `fields` selects the same documents before `s` as after it.
+fn commutes(fields: &[String], s: &StageEntry) -> bool {
+    let free = |changed: &str| !changed.is_empty() && !fields.iter().any(|f| overlap(f, changed));
+    match s.name.as_str() {
+        "$match" | "$sort" => true,
+        "$addFields" | "$set" => s.body.as_object().is_some_and(|o| o.keys().all(|k| free(k))),
+        "$unset" => match &s.body {
+            Value::String(f) => free(f),
+            Value::Array(a) => a.iter().all(|f| f.as_str().is_some_and(free)),
+            _ => false,
+        },
+        "$lookup" => s.body.get("as").and_then(Value::as_str).is_some_and(free),
+        "$unwind" => {
+            let index_free = s.body.get("includeArrayIndex").is_none_or(|i| i.as_str().is_some_and(free));
+            index_free && unwind_path(&s.body).is_some_and(|p| free(&p))
+        }
+        "$project" => {
+            let Some(o) = s.body.as_object() else { return false };
+            let on = |v: &Value| v.as_bool().or_else(|| v.as_f64().map(|n| n != 0.0));
+            let id_off = o.get("_id").is_some_and(|v| on(v) == Some(false));
+            let rest: Vec<(&String, &Value)> = o.iter().filter(|(k, _)| *k != "_id").collect();
+            if (!rest.is_empty() || id_off) && rest.iter().all(|(_, v)| on(v) == Some(false)) {
+                return o.iter().all(|(k, v)| on(v) == Some(true) || free(k));
+            }
+            // Kept as is: listed with 1 (or under a listed field), and never computed.
+            fields.iter().all(|f| {
+                let kept = |k: &str| f.strip_prefix(k).is_some_and(|r| r.is_empty() || r.starts_with('.'));
+                (kept("_id") && !id_off && o.get("_id").is_none_or(|v| on(v) == Some(true))) || rest.iter().any(|(k, v)| kept(k) && on(v) == Some(true))
+            })
+        }
+        _ => false,
+    }
+}
+
+/// The first enabled `$match` that gives the same result in front of an earlier reshaping stage:
+/// `(its index, the earliest index it can move to)`.
+pub fn movable_match(stages: &[StageEntry]) -> Option<(usize, usize)> {
+    stages.iter().enumerate().filter(|(_, s)| s.enabled && s.name == "$match").find_map(|(m, s)| {
+        let mut fields = Vec::new();
+        match_fields(&s.body, &mut fields)?;
+        if fields.is_empty() {
+            return None;
+        }
+        let mut to = None;
+        for (i, before) in stages[..m].iter().enumerate().rev().filter(|(_, b)| b.enabled) {
+            if !commutes(&fields, before) {
+                break;
+            }
+            if RESHAPE.contains(&before.name.as_str()) {
+                to = Some(i);
+            }
+        }
+        to.map(|to| (m, to))
+    })
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StageWarning {
@@ -153,7 +234,8 @@ pub struct StageWarning {
 /// index in that collection, `None` when unknown.
 pub fn stage_warnings(stages: &[StageEntry], indexed_fields: &dyn Fn(&str) -> Option<Vec<String>>) -> Vec<StageWarning> {
     let mut out = Vec::new();
-    let (mut reshaped, mut limited) = (false, false);
+    let movable = movable_match(stages).map(|(m, _)| m);
+    let mut limited = false;
     for (index, s) in stages.iter().enumerate() {
         if !s.enabled {
             continue;
@@ -169,7 +251,7 @@ pub fn stage_warnings(stages: &[StageEntry], indexed_fields: &dyn Fn(&str) -> Op
         if matches!(n, "$group" | "$sortByCount" | "$count") {
             limited = false;
         }
-        if n == "$match" && reshaped {
+        if movable == Some(index) {
             out.push(StageWarning { index, key: "match_after_reshape" });
         }
         if n == "$lookup" {
@@ -184,9 +266,18 @@ pub fn stage_warnings(stages: &[StageEntry], indexed_fields: &dyn Fn(&str) -> Op
         if n == "$out" || n == "$merge" {
             out.push(StageWarning { index, key: "writes_disable_preview" });
         }
-        if RESHAPE.contains(&n) {
-            reshaped = true;
-        }
     }
     out
+}
+
+#[cfg(test)]
+mod overlap_tests {
+    use super::overlap;
+
+    #[test]
+    fn array_positions_do_not_separate_paths() {
+        assert!(overlap("items.0.price", "items.price"));
+        assert!(overlap("items", "items.0"));
+        assert!(!overlap("items.0.price", "items.qty"));
+    }
 }

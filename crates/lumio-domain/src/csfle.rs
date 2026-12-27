@@ -264,20 +264,6 @@ pub fn master_key_json(provider: &str, get: impl Fn(&str) -> Option<String>) -> 
     Some(stringify(&Value::Object(m)))
 }
 
-/// A readable name for a key in a picker: its alternate names, else a short id.
-pub fn key_label(k: &DataKeyInfo) -> String {
-    let names = if k.key_alt_names.is_empty() {
-        format!("{}…", k.id.chars().take(8).collect::<String>())
-    } else {
-        k.key_alt_names.join(", ")
-    };
-    if k.provider.is_empty() {
-        names
-    } else {
-        format!("{names} ({})", k.provider)
-    }
-}
-
 static PLAINTEXT_REQUIRED: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"csfle_plaintext_required:([^\s"]+)"#).unwrap());
 
 /// The encrypted paths a rejected save wants confirmed as plain text, or `None` for other errors.
@@ -415,17 +401,6 @@ mod tests {
             parse(master_key_json("gcp", form(&[("projectId", "p"), ("location", "global"), ("keyRing", "r"), ("keyName", "k")]))),
             json!({ "projectId": "p", "location": "global", "keyRing": "r", "keyName": "k" })
         );
-    }
-
-    #[test]
-    fn key_labels() {
-        let k = |names: &[&str], provider: &str| DataKeyInfo {
-            id: "AAAAAAAAAAAAAAAAAAAAAA==".into(),
-            key_alt_names: names.iter().map(|s| s.to_string()).collect(),
-            provider: provider.into(),
-        };
-        assert_eq!(key_label(&k(&["pii"], "local")), "pii (local)");
-        assert_eq!(key_label(&k(&[], "")), "AAAAAAAA…");
     }
 
     #[test]
