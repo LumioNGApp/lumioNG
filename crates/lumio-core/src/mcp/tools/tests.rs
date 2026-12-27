@@ -36,6 +36,22 @@ fn resolves_by_id_label_or_single() {
     assert!(resolve_session(&two, &json!({})).unwrap_err().contains("Local, Staging"));
     assert!(resolve_session(&two, &json!({ "connection": "x" })).is_err());
     assert!(resolve_session(&[], &json!({})).is_err());
+    let same = [s("a", "Orders"), s("b", "orders")];
+    assert!(resolve_session(&same, &json!({ "connection": "Orders" })).unwrap_err().contains("a, b"), "never picks one silently");
+    assert_eq!(resolve_session(&same, &json!({ "connection": "b" })).unwrap().id, "b");
+}
+
+#[test]
+fn updates_and_projections_cannot_copy_a_redacted_field() {
+    let state = AppState::default();
+    let redact = ["password".to_string()];
+    let ctx = ToolCtx { state: &state, sessions: &[], allow_writes: true, redact: &redact, audit_reads: false };
+    use mongodb::options::UpdateModifications as U;
+    assert!(refuse_redacted_update(&ctx, &U::Document(doc! { "$rename": { "password": "x" } })).is_err());
+    assert!(refuse_redacted_update(&ctx, &U::Pipeline(vec![doc! { "$set": { "x": "$password" } }])).is_err());
+    assert!(refuse_redacted_update(&ctx, &U::Document(doc! { "$set": { "password": "new" } })).is_ok());
+    assert!(projection_arg(&ctx, &json!({ "projection": { "x": "$password" } })).is_err());
+    assert!(projection_arg(&ctx, &json!({ "projection": { "password": 0 } })).unwrap().is_some());
 }
 
 #[test]

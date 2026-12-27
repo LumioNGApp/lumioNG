@@ -83,6 +83,7 @@ impl Core {
 
     /// Starts file logging in `paths.log` (process-wide; call once at startup, not in tests).
     pub fn init_logging(&self) {
+        self.0.paths.make_private();
         crate::logging::init(self.0.paths.log.clone());
     }
 

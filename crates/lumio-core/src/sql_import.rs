@@ -1,20 +1,107 @@
 //! Parses a generic SQL dump (`CREATE TABLE` + `INSERT INTO`) into per-table documents; value
 //! types come from each literal's own kind, not the declared column type.
-use crate::value_infer::{bson_type_name, infer_bson, InferOptions};
-use mongodb::bson::{Bson, Document};
-use sqlparser::ast::{Expr, Insert, ObjectName, SetExpr, Statement, TableObject, UnaryOperator, Value as SqlValue};
-use sqlparser::dialect::GenericDialect;
+use crate::value_infer::{bson_type_name, exact_number, infer_bson, InferOptions};
+use mongodb::bson::{spec::BinarySubtype, Binary, Bson, Document};
+use sqlparser::ast::{BinaryOperator, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Insert, ObjectName, SetExpr, Statement, TableObject, UnaryOperator, Value as SqlValue};
+use sqlparser::dialect::{GenericDialect, MySqlDialect};
 use sqlparser::parser::Parser;
 use std::collections::{HashMap, HashSet};
 
+/// Whether a dump is MySQL / MariaDB text, judged from its first bytes: there `\` escapes inside strings.
+pub fn is_mysql_dump(head: &[u8]) -> bool {
+    // Markers count at the start of a line only: rows can hold any text.
+    let head = String::from_utf8_lossy(head);
+    if head.contains("PostgreSQL database dump") || head.trim_start().starts_with("PRAGMA foreign_keys") {
+        return false;
+    }
+    let starts = ["-- MySQL dump", "-- MariaDB dump", "-- phpMyAdmin", "INSERT INTO `", "CREATE TABLE `", "CREATE TABLE IF NOT EXISTS `"];
+    head.lines().map(str::trim_start).any(|l| starts.iter().any(|m| l.starts_with(m)) || (l.starts_with(')') && l.contains("ENGINE=")) || (l.starts_with("/*!") && l.contains("MariaDB dump")))
+}
+
 /// Parses one statement's raw text into a single `Statement` — the only place `sqlparser` runs in production.
-pub fn parse_one_statement(text: &str) -> Result<Statement, String> {
-    let dialect = GenericDialect {};
-    let mut statements = Parser::parse_sql(&dialect, text).map_err(|e| e.to_string())?;
+pub fn parse_one_statement(text: &str, mysql: bool) -> Result<Statement, String> {
+    let mut statements = if mysql { Parser::parse_sql(&MySqlDialect {}, text) } else { Parser::parse_sql(&GenericDialect {}, text) }.map_err(|e| e.to_string())?;
     if statements.is_empty() {
         return Err("statement text produced no parsed statement".to_string());
     }
     Ok(statements.remove(0))
+}
+
+/// One statement of a dump, as an import sees it.
+pub enum DumpStatement {
+    Parsed(Box<Statement>),
+    /// It holds rows for `table` that cannot be read.
+    Unreadable { table: String, reason: String },
+    /// Something an import does not need (SET, LOCK TABLES, …).
+    Other,
+}
+
+pub fn read_statement(text: &str, lossy: bool, mysql: bool) -> DumpStatement {
+    let reason = if lossy {
+        "it contains raw binary data; dump again with --hex-blob".to_string()
+    } else {
+        match parse_one_statement(text, mysql) {
+            Ok(s @ (Statement::Insert(_) | Statement::CreateTable(_))) => return DumpStatement::Parsed(Box::new(s)),
+            Ok(Statement::Copy { .. }) => "COPY data is not supported; dump again with --inserts".to_string(),
+            Ok(_) => return DumpStatement::Other,
+            Err(e) => e,
+        }
+    };
+    match written_table(text) {
+        Some(table) => DumpStatement::Unreadable { table, reason },
+        None => DumpStatement::Other,
+    }
+}
+
+/// The table an `INSERT` / `REPLACE` / `COPY … FROM` text writes to, found without parsing the statement.
+fn written_table(text: &str) -> Option<String> {
+    let (verb, mut rest) = text.split_once(char::is_whitespace)?;
+    match verb.to_ascii_uppercase().as_str() {
+        "INSERT" | "REPLACE" => {
+            // INSERT [IGNORE | LOW_PRIORITY | OR REPLACE …] INTO name
+            for _ in 0..5 {
+                let (word, after) = rest.trim_start().split_once(char::is_whitespace)?;
+                rest = after;
+                if word.eq_ignore_ascii_case("INTO") {
+                    return Some(last_ident(rest.trim_start()));
+                }
+            }
+            None
+        }
+        "COPY" if text.to_ascii_uppercase().contains(" FROM ") => Some(last_ident(rest.trim_start())),
+        _ => None,
+    }
+}
+
+/// The last segment of the possibly quoted, possibly schema-qualified name `text` starts with.
+fn last_ident(text: &str) -> String {
+    let mut rest = text;
+    loop {
+        let close = match rest.chars().next() {
+            Some(q @ ('`' | '"')) => Some(q),
+            Some('[') => Some(']'),
+            _ => None,
+        };
+        let (name, after) = match close {
+            Some(c) => rest[1..].split_once(c).unwrap_or((&rest[1..], "")),
+            None => rest.split_at(rest.find(|c: char| c.is_whitespace() || matches!(c, '(' | '.')).unwrap_or(rest.len())),
+        };
+        match after.strip_prefix('.') {
+            Some(next) => rest = next,
+            None => return name.to_string(),
+        }
+    }
+}
+
+/// Why a parsed `INSERT`'s rows cannot be imported, if so.
+pub fn insert_problem(insert: &Insert, cols: &[String]) -> Option<&'static str> {
+    if insert_values_rows(insert).is_none() {
+        Some("only INSERT … VALUES can be imported")
+    } else if cols.is_empty() {
+        Some("its column names are unknown: no column list and no CREATE TABLE before it")
+    } else {
+        None
+    }
 }
 
 /// The table segment of a possibly schema-qualified identifier (`public.movie` -> `movie`); Mongo collections are flat.
@@ -57,6 +144,8 @@ pub struct TableSchema {
     pub name: String,
     pub columns: Vec<String>,
     pub row_count: u64,
+    /// Statements with rows for this table that cannot be read.
+    pub unreadable: u64,
     /// Per-column inferred type label, aligned with `columns`; empty when built with `sample_types: false`.
     pub column_types: Vec<String>,
 }
@@ -75,6 +164,7 @@ pub struct SqlSchemaAccumulator {
     seen: HashSet<String>,
     order: Vec<String>,
     counts: HashMap<String, u64>,
+    unreadable: HashMap<String, u64>,
     sampled_tables: HashSet<String>,
     types_by_table: HashMap<String, HashMap<String, HashSet<&'static str>>>,
 }
@@ -89,9 +179,25 @@ impl SqlSchemaAccumulator {
             seen: HashSet::new(),
             order: Vec::new(),
             counts: HashMap::new(),
+            unreadable: HashMap::new(),
             sampled_tables: HashSet::new(),
             types_by_table: HashMap::new(),
         }
+    }
+
+    pub fn add(&mut self, stmt: &DumpStatement) {
+        match stmt {
+            DumpStatement::Parsed(s) => self.add_statement(s),
+            DumpStatement::Unreadable { table, .. } => self.add_unreadable(table),
+            DumpStatement::Other => {}
+        }
+    }
+
+    fn add_unreadable(&mut self, table: &str) {
+        if self.seen.insert(table.to_string()) {
+            self.order.push(table.to_string());
+        }
+        *self.unreadable.entry(table.to_string()).or_insert(0) += 1;
     }
 
     pub fn add_statement(&mut self, stmt: &Statement) {
@@ -107,8 +213,8 @@ impl SqlSchemaAccumulator {
             Statement::Insert(insert) => {
                 let table = insert_table_ident(insert);
                 let cols = resolve_insert_columns(insert, &self.columns_by_table);
-                if cols.is_empty() {
-                    return;
+                if insert_problem(insert, &cols).is_some() {
+                    return self.add_unreadable(&table);
                 }
                 if self.seen.insert(table.clone()) {
                     self.order.push(table.clone());
@@ -123,7 +229,7 @@ impl SqlSchemaAccumulator {
                             type_map
                                 .entry(col.clone())
                                 .or_default()
-                                .insert(bson_type_name(&expr_to_bson(expr, &self.opts)));
+                                .extend(expr_to_bson(expr, &self.opts).ok().map(|b| bson_type_name(&b)));
                         }
                     }
                 }
@@ -155,6 +261,7 @@ impl SqlSchemaAccumulator {
                 TableSchema {
                     name: name.clone(),
                     row_count: *self.counts.get(name).unwrap_or(&0),
+                    unreadable: *self.unreadable.get(name).unwrap_or(&0),
                     columns,
                     column_types,
                 }
@@ -164,46 +271,91 @@ impl SqlSchemaAccumulator {
     }
 }
 
-fn value_to_bson(v: &SqlValue, opts: &InferOptions) -> Bson {
-    match v {
-        SqlValue::Number(n, _) => {
-            if let Ok(i) = n.parse::<i64>() {
-                Bson::Int64(i)
-            } else if let Ok(f) = n.parse::<f64>() {
-                Bson::Double(f)
-            } else {
-                Bson::Null
-            }
-        }
+fn value_to_bson(v: &SqlValue, opts: &InferOptions) -> Result<Bson, String> {
+    Ok(match v {
+        SqlValue::Number(n, _) => exact_number(n).ok_or_else(|| unsupported(v))?,
         // Every SQL string literal is run through `value_infer` instead of always becoming
         // `Bson::String` — recovers nested objects/arrays and scalar types a dump quoted as text.
-        SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) => infer_bson(s, opts),
+        SqlValue::SingleQuotedString(s) | SqlValue::DoubleQuotedString(s) | SqlValue::EscapedStringLiteral(s) | SqlValue::NationalStringLiteral(s) => infer_bson(s, opts),
+        SqlValue::DollarQuotedString(s) => infer_bson(&s.value, opts),
+        SqlValue::HexStringLiteral(h) => Bson::Binary(Binary { subtype: BinarySubtype::Generic, bytes: hex_bytes(h).ok_or_else(|| unsupported(v))? }),
+        // MySQL BIT: b'101'
+        SqlValue::SingleQuotedByteStringLiteral(s) => i64::from_str_radix(s, 2).map_or_else(|_| Bson::String(s.clone()), Bson::Int64),
         SqlValue::Boolean(b) => Bson::Boolean(*b),
         SqlValue::Null => Bson::Null,
-        _ => Bson::Null,
+        _ => return Err(unsupported(v)),
+    })
+}
+
+/// Why a value is refused: a wrong `null` in its place would go unnoticed.
+fn unsupported(v: &dyn std::fmt::Display) -> String {
+    let text: String = v.to_string().chars().take(80).collect();
+    format!("this value is not a plain literal: {text}")
+}
+
+fn hex_bytes(h: &str) -> Option<Vec<u8>> {
+    let h = if h.len().is_multiple_of(2) { h.to_string() } else { format!("0{h}") };
+    h.is_ascii().then_some(())?;
+    (0..h.len()).step_by(2).map(|i| u8::from_str_radix(&h[i..i + 2], 16).ok()).collect()
+}
+
+/// The text of a string built from literals, as `sqlite3 .dump` writes line breaks: `replace('a\nb','\n',char(10))`.
+fn text_of(expr: &Expr) -> Option<String> {
+    match expr {
+        Expr::Value(v) => match &v.value {
+            SqlValue::SingleQuotedString(s) | SqlValue::EscapedStringLiteral(s) | SqlValue::NationalStringLiteral(s) => Some(s.clone()),
+            _ => None,
+        },
+        Expr::Nested(e) => text_of(e),
+        Expr::BinaryOp { left, op: BinaryOperator::StringConcat, right } => Some(text_of(left)? + &text_of(right)?),
+        Expr::Function(f) => {
+            let FunctionArguments::List(list) = &f.args else { return None };
+            let args: Vec<&Expr> = list.args.iter().map(|a| if let FunctionArg::Unnamed(FunctionArgExpr::Expr(e)) = a { Some(e) } else { None }).collect::<Option<_>>()?;
+            match (f.name.to_string().to_ascii_lowercase().as_str(), args.as_slice()) {
+                ("replace", [s, from, to]) => {
+                    let from = text_of(from).filter(|f| !f.is_empty())?;
+                    Some(text_of(s)?.replace(&from, &text_of(to)?))
+                }
+                ("char" | "chr", codes) => codes.iter().map(|c| c.to_string().parse().ok().and_then(char::from_u32)).collect(),
+                _ => None,
+            }
+        }
+        _ => None,
     }
 }
 
-/// Best-effort literal-only conversion; anything else (subqueries, function calls) becomes `null`.
-fn expr_to_bson(expr: &Expr, opts: &InferOptions) -> Bson {
+/// Literals, and strings built from them; anything else (subqueries, other functions) is an error.
+fn expr_to_bson(expr: &Expr, opts: &InferOptions) -> Result<Bson, String> {
     match expr {
         Expr::Value(v) => value_to_bson(v, opts),
-        Expr::UnaryOp { op: UnaryOperator::Minus, expr } => match expr_to_bson(expr, opts) {
-            Bson::Int64(n) => Bson::Int64(-n),
-            Bson::Double(n) => Bson::Double(-n),
-            other => other,
+        Expr::UnaryOp { op: UnaryOperator::Minus, expr: inner } => match &**inner {
+            Expr::Value(v) => match &v.value {
+                SqlValue::Number(n, _) => exact_number(&format!("-{n}")).ok_or_else(|| unsupported(expr)),
+                _ => Err(unsupported(expr)),
+            },
+            _ => Err(unsupported(expr)),
         },
-        _ => Bson::Null,
+        Expr::UnaryOp { op: UnaryOperator::Plus, expr } | Expr::Nested(expr) | Expr::Cast { expr, .. } | Expr::Convert { expr, .. } => expr_to_bson(expr, opts),
+        Expr::TypedString(t) => value_to_bson(&t.value, opts),
+        // _binary 'text' (mysqldump) is a blob; other introducers only name the character set.
+        Expr::Prefixed { prefix, value } => match (&**value, prefix.value.eq_ignore_ascii_case("_binary")) {
+            (Expr::Value(v), true) => match &v.value {
+                SqlValue::SingleQuotedString(s) => Ok(Bson::Binary(Binary { subtype: BinarySubtype::Generic, bytes: s.clone().into_bytes() })),
+                other => value_to_bson(other, opts),
+            },
+            _ => expr_to_bson(value, opts),
+        },
+        Expr::Array(a) => a.elem.iter().map(|e| expr_to_bson(e, opts)).collect::<Result<_, _>>().map(Bson::Array),
+        _ => text_of(expr).map(|s| infer_bson(&s, opts)).ok_or_else(|| unsupported(expr)),
     }
 }
 
-/// Converts one `INSERT` row's literals into a document, zipping against `cols` (extra/missing values are silently dropped).
-pub fn row_to_document(cols: &[String], row: &[Expr], opts: &InferOptions) -> Document {
-    let mut d = Document::new();
-    for (col, expr) in cols.iter().zip(row.iter()) {
-        d.insert(col.clone(), expr_to_bson(expr, opts));
+/// Converts one `INSERT` row's literals into a document, zipping against `cols`; the error says why a row cannot be read.
+pub fn row_to_document(cols: &[String], row: &[Expr], opts: &InferOptions) -> Result<Document, String> {
+    if cols.len() != row.len() {
+        return Err(format!("the row has {} values for {} columns", row.len(), cols.len()));
     }
-    d
+    cols.iter().zip(row).map(|(col, expr)| Ok((col.clone(), expr_to_bson(expr, opts).map_err(|e| format!("column {col}: {e}"))?))).collect()
 }
 
 /// Decides the target collection: a caller-supplied `target_coll` takes every table's rows (the
@@ -254,19 +406,19 @@ mod tests {
 
     #[test]
     fn parse_one_statement_parses_a_single_create_table_statement() {
-        let stmt = parse_one_statement("CREATE TABLE t (a INT)").unwrap();
+        let stmt = parse_one_statement("CREATE TABLE t (a INT)", false).unwrap();
         assert!(matches!(stmt, Statement::CreateTable(_)));
     }
 
     #[test]
     fn parse_one_statement_parses_a_single_insert_statement() {
-        let stmt = parse_one_statement("INSERT INTO t VALUES (1)").unwrap();
+        let stmt = parse_one_statement("INSERT INTO t VALUES (1)", false).unwrap();
         assert!(matches!(stmt, Statement::Insert(_)));
     }
 
     #[test]
     fn parse_one_statement_rejects_malformed_sql_as_an_error_not_a_panic() {
-        assert!(parse_one_statement("CREATE TABLE (((").is_err());
+        assert!(parse_one_statement("CREATE TABLE (((", false).is_err());
     }
 
     fn accumulate(sql: &str, sample_types: bool, opts: InferOptions) -> (Vec<TableSchema>, HashMap<String, Vec<String>>) {
@@ -316,20 +468,88 @@ mod tests {
     }
 
     #[test]
-    fn accumulator_skips_an_insert_with_no_columns_and_no_known_create_table() {
+    fn accumulator_reports_an_insert_with_no_columns_and_no_known_create_table() {
         let opts = InferOptions { parse_json_like: true, infer_scalars: true };
         let (schemas, _) = accumulate("INSERT INTO ghost VALUES (1, 2);", false, opts);
-        assert!(schemas.is_empty());
+        assert_eq!((schemas[0].name.as_str(), schemas[0].row_count, schemas[0].unreadable), ("ghost", 0, 1));
     }
 
     #[test]
-    fn accumulator_skips_an_implicit_column_insert_that_appears_before_its_create_table() {
-        // Single forward pass: real dump tools emit CREATE TABLE before INSERT, so out-of-order INSERTs just go uncounted.
+    fn accumulator_reports_an_implicit_column_insert_that_appears_before_its_create_table() {
+        // Single forward pass: real dump tools emit CREATE TABLE before INSERT.
         let sql = "INSERT INTO t VALUES (1, 2); CREATE TABLE t (a INT, b INT);";
         let opts = InferOptions { parse_json_like: true, infer_scalars: true };
         let (schemas, _) = accumulate(sql, false, opts);
         assert_eq!(schemas.len(), 1);
-        assert_eq!(schemas[0].row_count, 0);
+        assert_eq!((schemas[0].row_count, schemas[0].unreadable), (0, 1));
+    }
+
+    #[test]
+    fn rows_that_cannot_be_read_are_reported_with_their_table() {
+        let unreadable = |sql: &str, lossy: bool| match read_statement(sql, lossy, false) {
+            DumpStatement::Unreadable { table, .. } => Some(table),
+            _ => None,
+        };
+        assert_eq!(unreadable("INSERT IGNORE INTO `shop`.`order items` VALUES (((", false).as_deref(), Some("order items"));
+        assert_eq!(unreadable("INSERT INTO t(a) VALUES ('\u{fffd}')", true).as_deref(), Some("t"));
+        assert_eq!(unreadable("COPY public.users (id) FROM stdin", false).as_deref(), Some("users"));
+        assert_eq!(unreadable("SET NAMES utf8 ((", false), None, "not data");
+    }
+
+    #[test]
+    fn text_inside_rows_does_not_make_a_dump_mysql() {
+        assert!(!is_mysql_dump(b"-- HeidiSQL\nINSERT INTO \"t\" VALUES ('ENGINE=InnoDB');"));
+        assert!(!is_mysql_dump(b"INSERT INTO t VALUES ('see INSERT INTO `x`');"));
+        assert!(!is_mysql_dump(b"PRAGMA foreign_keys=OFF;\nCREATE TABLE `t` (a);"));
+        assert!(is_mysql_dump(b"CREATE TABLE t (\n  a int\n) ENGINE=InnoDB;"));
+        assert!(is_mysql_dump(b"/*!999999\\- enable the sandbox mode */\n-- MariaDB dump 10.19"));
+    }
+
+    fn row(values: &str) -> Result<Document, String> {
+        let statements = parse_statements(&format!("INSERT INTO t VALUES ({values});")).unwrap();
+        let Statement::Insert(insert) = &statements[0] else { panic!("expected Insert") };
+        let row = insert_values_rows(insert).unwrap()[0].clone();
+        let cols: Vec<String> = (0..row.len()).map(|i| format!("c{i}")).collect();
+        row_to_document(&cols, &row, &InferOptions { parse_json_like: true, infer_scalars: true })
+    }
+
+    #[test]
+    fn values_built_from_literals_are_read_and_others_refused() {
+        let d = row(r"replace('a\nb','\n',char(10)), 'x' || 'y', ARRAY[1, 2], $$it's$$, CAST('z' AS TEXT)").unwrap();
+        assert_eq!(d.get_str("c0").unwrap(), "a\nb");
+        assert_eq!(d.get_str("c1").unwrap(), "xy");
+        assert_eq!(d.get_array("c2").unwrap(), &vec![Bson::Int64(1), Bson::Int64(2)]);
+        assert_eq!(d.get_str("c3").unwrap(), "it's");
+        assert_eq!(d.get_str("c4").unwrap(), "z");
+        assert!(row("TO_DATE('2024-01-01','YYYY-MM-DD')").unwrap_err().contains("TO_DATE"));
+        assert!(row("(SELECT 1)").is_err());
+        assert!(row_to_document(&["a".into()], &[], &InferOptions { parse_json_like: true, infer_scalars: true }).is_err(), "a short row");
+    }
+
+    #[test]
+    fn numbers_keep_every_digit() {
+        let d = row("12345678901234567.89, 18446744073709551615, -9223372036854775808, 1.50, -0.1, 1e3").unwrap();
+        assert!(matches!(d.get("c0"), Some(Bson::Decimal128(x)) if x.to_string() == "12345678901234567.89"));
+        assert!(matches!(d.get("c1"), Some(Bson::Decimal128(x)) if x.to_string() == "18446744073709551615"));
+        assert_eq!(d.get_i64("c2").unwrap(), i64::MIN);
+        assert_eq!(d.get_f64("c3").unwrap(), 1.5);
+        assert_eq!(d.get_f64("c4").unwrap(), -0.1);
+        assert_eq!(d.get_f64("c5").unwrap(), 1000.0);
+    }
+
+    #[test]
+    fn mysql_text_is_recognized_and_its_escapes_and_blobs_are_read() {
+        assert!(is_mysql_dump(b"-- MySQL dump 10.13"));
+        assert!(!is_mysql_dump(b"-- PostgreSQL database dump\nCREATE TABLE t (a text);"));
+        let DumpStatement::Parsed(s) = read_statement(r"INSERT INTO `t` VALUES ('it\'s',0x0102,_binary 'ab',b'101')", false, true) else { panic!("not parsed") };
+        let Statement::Insert(insert) = &*s else { panic!("expected Insert") };
+        let cols: Vec<String> = ["s", "h", "b", "bit"].map(String::from).to_vec();
+        let opts = InferOptions { parse_json_like: true, infer_scalars: true };
+        let d = row_to_document(&cols, insert_values_rows(insert).unwrap()[0], &opts).unwrap();
+        assert_eq!(d.get_str("s").unwrap(), "it's");
+        assert_eq!(d.get_binary_generic("h").unwrap(), &vec![1, 2]);
+        assert_eq!(d.get_binary_generic("b").unwrap(), b"ab");
+        assert_eq!(d.get_i64("bit").unwrap(), 5);
     }
 
     #[test]
@@ -373,7 +593,7 @@ mod tests {
         let Statement::Insert(insert) = &statements[0] else { panic!("expected Insert") };
         let rows = insert_values_rows(insert).unwrap();
         let opts = InferOptions { parse_json_like: true, infer_scalars: true };
-        let doc = row_to_document(&["id".into(), "name".into(), "active".into()], rows[0], &opts);
+        let doc = row_to_document(&["id".into(), "name".into(), "active".into()], rows[0], &opts).unwrap();
         assert_eq!(doc.get_i64("id").unwrap(), 1);
         assert_eq!(doc.get_str("name").unwrap(), "Ada");
         assert!(doc.get_bool("active").unwrap());
@@ -385,7 +605,7 @@ mod tests {
         let Statement::Insert(insert) = &statements[0] else { panic!("expected Insert") };
         let rows = insert_values_rows(insert).unwrap();
         let opts = InferOptions { parse_json_like: true, infer_scalars: true };
-        let doc = row_to_document(&["a".into(), "b".into(), "c".into()], rows[0], &opts);
+        let doc = row_to_document(&["a".into(), "b".into(), "c".into()], rows[0], &opts).unwrap();
         assert_eq!(doc.get_i64("a").unwrap(), -5);
         assert_eq!(doc.get_f64("b").unwrap(), 3.14);
         assert_eq!(doc.get("c").unwrap(), &Bson::Null);
@@ -400,7 +620,7 @@ mod tests {
         let Statement::Insert(insert) = &statements[0] else { panic!("expected Insert") };
         let rows = insert_values_rows(insert).unwrap();
         let opts = InferOptions { parse_json_like: true, infer_scalars: true };
-        let doc = row_to_document(&["address".into()], rows[0], &opts);
+        let doc = row_to_document(&["address".into()], rows[0], &opts).unwrap();
         let nested = doc.get_document("address").unwrap();
         assert_eq!(nested.get_str("city").unwrap(), "Hanoi");
         assert_eq!(nested.get_i32("zip").unwrap(), 100000);
@@ -414,7 +634,7 @@ mod tests {
         let Statement::Insert(insert) = &statements[0] else { panic!("expected Insert") };
         let rows = insert_values_rows(insert).unwrap();
         let opts = InferOptions { parse_json_like: true, infer_scalars: true };
-        let doc = row_to_document(&["n".into()], rows[0], &opts);
+        let doc = row_to_document(&["n".into()], rows[0], &opts).unwrap();
         assert_eq!(doc.get_i64("n").unwrap(), 42);
     }
 
@@ -424,7 +644,7 @@ mod tests {
         let Statement::Insert(insert) = &statements[0] else { panic!("expected Insert") };
         let rows = insert_values_rows(insert).unwrap();
         let opts = InferOptions { parse_json_like: false, infer_scalars: false };
-        let doc = row_to_document(&["n".into()], rows[0], &opts);
+        let doc = row_to_document(&["n".into()], rows[0], &opts).unwrap();
         assert_eq!(doc.get_str("n").unwrap(), "42");
     }
 
@@ -506,7 +726,7 @@ mod tests {
         let mut statement_texts = Vec::new();
         while let Some(text) = scanner.next_statement().unwrap() {
             statement_texts.push(text.clone());
-            if let Ok(stmt) = parse_one_statement(&text) {
+            if let Ok(stmt) = parse_one_statement(&text, false) {
                 acc.add_statement(&stmt);
             }
         }

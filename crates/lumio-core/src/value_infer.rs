@@ -52,9 +52,7 @@ fn infer_scalar(s: &str) -> Option<Bson> {
         return Some(Bson::Int64(n));
     }
     if is_clean_double(s) {
-        if let Ok(f) = s.parse::<f64>() {
-            return Some(Bson::Double(f));
-        }
+        return exact_number(s);
     }
     match s.to_ascii_lowercase().as_str() {
         "true" => return Some(Bson::Boolean(true)),
@@ -70,6 +68,40 @@ fn infer_scalar(s: &str) -> Option<Bson> {
         return Some(Bson::DateTime(dt));
     }
     None
+}
+
+/// A decimal number as int64, double, or Decimal128 / text when a double would change its digits.
+pub fn exact_number(s: &str) -> Option<Bson> {
+    if let Ok(i) = s.parse::<i64>() {
+        return Some(Bson::Int64(i));
+    }
+    let digits = decimal_digits(s)?;
+    let f = s.parse::<f64>().ok()?;
+    if f.is_finite() && decimal_digits(&format!("{f:e}")).as_ref() == Some(&digits) {
+        return Some(Bson::Double(f));
+    }
+    Some(s.parse().map_or_else(|_| Bson::String(s.to_string()), Bson::Decimal128))
+}
+
+/// Sign, significant digits and power of ten of a decimal number: equal for equal numbers.
+fn decimal_digits(s: &str) -> Option<(bool, String, i64)> {
+    let (mantissa, exp) = match s.split_once(['e', 'E']) {
+        Some((m, e)) => (m, e.parse::<i64>().ok()?),
+        None => (s, 0),
+    };
+    let neg = mantissa.starts_with('-');
+    let body = mantissa.strip_prefix(['-', '+']).unwrap_or(mantissa);
+    let (int, frac) = body.split_once('.').unwrap_or((body, ""));
+    let all = format!("{int}{frac}");
+    if all.is_empty() || !all.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let all = all.trim_start_matches('0');
+    let digits = all.trim_end_matches('0');
+    if digits.is_empty() {
+        return Some((false, String::new(), 0));
+    }
+    Some((neg, digits.to_string(), exp - frac.len() as i64 + (all.len() - digits.len()) as i64))
 }
 
 /// `s` (optionally `-`-prefixed) is all ASCII digits with no leading zero (other than a bare `"0"`) — a leading zero must stay a string.

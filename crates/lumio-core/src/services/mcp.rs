@@ -94,9 +94,6 @@ pub async fn mcp_stop(server: State<'_, McpServer>) -> Result<(), AppError> {
     *server.running.lock().await = None;
     Ok(())
 }
-pub async fn mcp_status(server: State<'_, McpServer>) -> Result<McpStatus, AppError> {
-    Ok(status_of(&*server.running.lock().await))
-}
 
 /// Replaces the list of connections MCP clients can see (the frontend calls it whenever sessions
 /// open, close or get relabelled).

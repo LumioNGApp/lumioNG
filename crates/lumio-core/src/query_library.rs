@@ -1,4 +1,5 @@
 use crate::error::AppError;
+use crate::registry::write_atomic;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -82,43 +83,92 @@ pub fn migrate_legacy(legacy_path: &Path, dir: &Path) -> Result<(), AppError> {
     Ok(())
 }
 
-fn read_query_content(dir: &Path, id: u32) -> Result<QueryContent, AppError> {
+/// `None` when the content is missing or damaged: one bad query must not hide the others.
+fn read_query_content(dir: &Path, id: u32) -> Result<Option<QueryContent>, AppError> {
     match std::fs::read_to_string(query_file_path(dir, id)) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| AppError::Parse(e.to_string())),
+        Ok(s) => match serde_json::from_str(&s) {
+            Ok(content) => Ok(Some(content)),
+            Err(e) => {
+                // Kept under another name: a save would otherwise drop or replace it.
+                tracing::warn!("saved query {id} is damaged ({e}); set aside");
+                let path = query_file_path(dir, id);
+                std::fs::rename(&path, path.with_extension(format!("corrupt-{}", crate::util::now_ms()))).map_err(AppError::io)?;
+                Ok(None)
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            Err(AppError::Io(format!("missing saved-query file for id {id}")))
+            tracing::warn!("saved query {id} has no file");
+            Ok(None)
         }
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => Err(AppError::Parse(format!("{id}.json: {e}"))),
         Err(e) => Err(AppError::io(e)),
     }
 }
 
-/// Missing manifest → Ok(vec![]) (fresh install); malformed manifest/content → Parse error;
-/// other read errors → Io error.
+fn read_manifest(dir: &Path) -> Result<Vec<ManifestEntry>, AppError> {
+    match std::fs::read_to_string(manifest_path(dir)) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| AppError::Parse(e.to_string())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(AppError::io(e)),
+    }
+}
+
+/// Missing manifest → Ok(vec![]) (fresh install); malformed manifest → Parse error; other read
+/// errors → Io error. A query whose own file is missing or damaged is left out.
 pub fn load(dir: &Path) -> Result<Vec<QueryNode>, AppError> {
-    let manifest = match std::fs::read_to_string(manifest_path(dir)) {
-        Ok(s) => {
-            serde_json::from_str::<Vec<ManifestEntry>>(&s).map_err(|e| AppError::Parse(e.to_string()))?
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(AppError::io(e)),
-    };
-    manifest
-        .into_iter()
-        .map(|entry| match entry {
-            ManifestEntry::Folder { id, parent_id, name } => Ok(QueryNode::Folder { id, parent_id, name }),
+    let mut out = Vec::new();
+    for entry in read_manifest(dir)? {
+        match entry {
+            ManifestEntry::Folder { id, parent_id, name } => out.push(QueryNode::Folder { id, parent_id, name }),
             ManifestEntry::Query { id, parent_id, name, updated_at } => {
-                let content = read_query_content(dir, id)?;
-                Ok(QueryNode::Query {
-                    id,
-                    parent_id,
-                    name,
-                    statement: content.statement,
-                    db: content.db,
-                    updated_at,
-                })
+                if let Some(QueryContent { statement, db }) = read_query_content(dir, id)? {
+                    out.push(QueryNode::Query { id, parent_id, name, statement, db, updated_at });
+                }
             }
-        })
-        .collect()
+        }
+    }
+    Ok(out)
+}
+
+/// Three-way merge by id: what changed since `base` in `mine` wins, the rest is taken from `theirs`
+/// (another window may have saved meanwhile). An edited node survives being deleted on the other side.
+pub fn merge(base: &[QueryNode], mine: &[QueryNode], theirs: &[QueryNode]) -> Vec<QueryNode> {
+    let find = |list: &'_ [QueryNode], id: u32| list.iter().find(|n| n.id() == id).cloned();
+    let mut out = Vec::new();
+    for n in mine {
+        let (was, other) = (find(base, n.id()), find(theirs, n.id()));
+        if was.as_ref() == Some(n) {
+            out.extend(other);
+        } else {
+            out.push(n.clone());
+        }
+    }
+    for n in theirs {
+        let was = find(base, n.id());
+        if find(mine, n.id()).is_none() && was.as_ref() != Some(n) {
+            out.push(n.clone());
+        }
+    }
+    // A node whose folder is gone moves to the root.
+    let folders: HashSet<u32> = out.iter().filter(|n| matches!(n, QueryNode::Folder { .. })).map(QueryNode::id).collect();
+    for n in &mut out {
+        let (QueryNode::Folder { parent_id, .. } | QueryNode::Query { parent_id, .. }) = n;
+        if parent_id.is_some_and(|p| !folders.contains(&p)) {
+            *parent_id = None;
+        }
+    }
+    out
+}
+
+/// Saves `mine` (edited from `base`) over whatever is stored now, and returns what was stored.
+pub fn save_merged(dir: &Path, base: &[QueryNode], mine: &[QueryNode]) -> Result<Vec<QueryNode>, AppError> {
+    std::fs::create_dir_all(dir).map_err(AppError::io)?;
+    // Another running copy of the app saves to the same folder.
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).write(true).open(dir.join("library.lock")).ok();
+    let _held = lock.as_ref().and_then(|f| f.lock().ok());
+    let nodes = merge(base, mine, &load(dir)?);
+    save(dir, &nodes)?;
+    Ok(nodes)
 }
 
 /// The statement of the saved query called exactly `name` (case-sensitive; first match wins), for `load("name")`.
@@ -129,33 +179,20 @@ pub fn find_statement(dir: &Path, name: &str) -> Result<Option<String>, AppError
     }))
 }
 
-/// Writes `manifest.json` plus one `<id>.json` per query node; stale per-id files for nodes no
-/// longer present (deleted queries) are removed so they don't leave orphaned content behind.
+/// Writes one `<id>.json` per query node, then `manifest.json`, then removes the files of queries the
+/// old manifest listed and the new one does not: stopped at any point, no listed query lacks its file.
 pub fn save(dir: &Path, nodes: &[QueryNode]) -> Result<(), AppError> {
     std::fs::create_dir_all(dir).map_err(AppError::io)?;
-
-    let live_ids: HashSet<u32> = nodes.iter().map(QueryNode::id).collect();
-    if let Ok(entries) = std::fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            let path = entry.path();
-            let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else { continue };
-            if stem == "manifest" || path.extension().and_then(|s| s.to_str()) != Some("json") {
-                continue;
-            }
-            if let Ok(id) = stem.parse::<u32>() {
-                if !live_ids.contains(&id) {
-                    let _ = std::fs::remove_file(&path);
-                }
-            }
-        }
-    }
-
+    let before = read_manifest(dir).unwrap_or_default();
     for n in nodes {
         if let QueryNode::Query { id, statement, db, .. } = n {
             let content = QueryContent { statement: statement.clone(), db: db.clone() };
             let json =
                 serde_json::to_string_pretty(&content).map_err(|e| AppError::Serialize(e.to_string()))?;
-            std::fs::write(query_file_path(dir, *id), json).map_err(AppError::io)?;
+            let path = query_file_path(dir, *id);
+            if !std::fs::read(&path).is_ok_and(|old| old == json.as_bytes()) {
+                write_atomic(&path, json.as_bytes())?;
+            }
         }
     }
 
@@ -172,7 +209,17 @@ pub fn save(dir: &Path, nodes: &[QueryNode]) -> Result<(), AppError> {
         .collect();
     let manifest_json =
         serde_json::to_string_pretty(&manifest).map_err(|e| AppError::Serialize(e.to_string()))?;
-    std::fs::write(manifest_path(dir), manifest_json).map_err(AppError::io)
+    write_atomic(&manifest_path(dir), manifest_json.as_bytes())?;
+
+    let live: HashSet<u32> = nodes.iter().map(QueryNode::id).collect();
+    for entry in before {
+        if let ManifestEntry::Query { id, .. } = entry {
+            if !live.contains(&id) {
+                let _ = std::fs::remove_file(query_file_path(dir, id));
+            }
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -269,12 +316,35 @@ mod tests {
     }
 
     #[test]
-    fn load_with_a_missing_query_content_file_is_an_error() {
-        let dir = temp_dir("lumiong_test_qlib_missing_content");
-        save(&dir, &[query(2, None, "a")]).unwrap();
+    fn a_bad_query_file_is_set_aside_and_the_others_still_load() {
+        let dir = temp_dir("lumiong_test_qlib_bad_content");
+        save(&dir, &[query(2, None, "a"), query(3, None, "b"), query(4, None, "c")]).unwrap();
         std::fs::remove_file(dir.join("2.json")).unwrap();
-        assert!(load(&dir).is_err());
+        std::fs::write(dir.join("3.json"), "{\"statement\": \"db.lost").unwrap();
+        assert_eq!(load(&dir).unwrap(), vec![query(4, None, "c")]);
+        let kept = std::fs::read_dir(&dir).unwrap().flatten().find(|e| e.file_name().to_string_lossy().starts_with("3.corrupt-")).unwrap();
+        assert!(std::fs::read_to_string(kept.path()).unwrap().contains("db.lost"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_changes() {
+        let dir = temp_dir("lumiong_test_qlib_two_windows");
+        let base = vec![query(2, None, "a"), query(3, None, "b"), query(4, None, "c")];
+        save(&dir, &base).unwrap();
+        // One window adds 10 and deletes 3; the other, still on the old list, renames 2 and adds 20.
+        save_merged(&dir, &base, &[query(2, None, "a"), query(4, None, "c"), query(10, None, "new")]).unwrap();
+        let mine = vec![query(2, None, "renamed"), query(3, None, "b"), query(4, None, "c"), query(20, None, "mine")];
+        let saved = save_merged(&dir, &base, &mine).unwrap();
+        assert_eq!(saved, vec![query(2, None, "renamed"), query(4, None, "c"), query(20, None, "mine"), query(10, None, "new")]);
+        assert_eq!(load(&dir).unwrap(), saved);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_node_added_to_a_folder_deleted_elsewhere_moves_to_the_root() {
+        let base = [folder(1, None, "f")];
+        assert_eq!(merge(&base, &[folder(1, None, "f"), query(5, Some(1), "q")], &[]), vec![query(5, None, "q")]);
     }
 
     #[test]

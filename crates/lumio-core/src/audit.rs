@@ -257,8 +257,8 @@ fn io_err(e: std::io::Error) -> AppError {
 struct Inner {
     dir: Option<PathBuf>,
     scope: AuditScope,
-    /// Hash of the last line written to `file` — saves re-reading the file for every record.
-    head: Option<(PathBuf, String)>,
+    /// Last line's hash and the file length after writing it — saves re-reading an unchanged file.
+    head: Option<(PathBuf, String, u64)>,
 }
 
 /// Cheap to clone (shared state); lives in `AppState` and is handed to the script engine.
@@ -337,20 +337,28 @@ impl AuditLog {
         }
         let (y, m) = year_month(e.ts);
         let path = dir.join(file_name(y, m));
-        let known_head = g.head.as_ref().is_some_and(|(p, _)| *p == path);
-        if !known_head {
+        if g.head.as_ref().is_none_or(|(p, ..)| *p != path) {
             std::fs::create_dir_all(&dir).map_err(io_err)?; // a known head means we wrote here already
         }
-
+        // Another running copy of the app appends to the same file: one writer at a time.
+        let writer = lock_dir(&dir);
+        let len = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let known_head = g.head.as_ref().is_some_and(|(p, _, l)| *p == path && *l == len);
         let prev = match &g.head {
-            Some((p, h)) if *p == path => h.clone(),
+            Some((_, h, _)) if known_head => h.clone(),
             _ => head_hash(&dir, &path)?,
         };
         e.prev_hash = prev;
         let line = serde_json::to_string(&e).map_err(|err| AppError::Serialize(err.to_string()))?;
         let result = append_line(&path, &line, known_head);
         match result {
-            Ok(()) => g.head = Some((path, hash_line(&line))),
+            Ok(len) => {
+                let hash = hash_line(&line);
+                if let Some(w) = &writer {
+                    write_head(w, &hash);
+                }
+                g.head = Some((path, hash, len));
+            }
             Err(err) => {
                 g.head = None; // the file may now end mid-line; the next record re-reads it
                 return Err(err);
@@ -408,9 +416,32 @@ impl AuditLog {
     }
 }
 
-/// Appends `line` + newline and syncs it to disk. Unless the head cache vouches that the file ends
+/// Holds the directory's writer lock until dropped; `None` where the file system has no locks.
+fn lock_dir(dir: &Path) -> Option<std::fs::File> {
+    let f = OpenOptions::new().create(true).truncate(false).read(true).write(true).open(dir.join("audit.lock")).ok()?;
+    f.lock().ok().map(|()| f)
+}
+
+/// Notes the newest line's hash in the lock file, so verification sees lines cut off the end.
+fn write_head(mut lock: &std::fs::File, hash: &str) {
+    use std::io::{Seek, SeekFrom};
+    // Always 64 characters: overwritten in place.
+    let _ = lock.seek(SeekFrom::Start(0)).and_then(|_| lock.write_all(hash.as_bytes()));
+}
+
+fn read_head(dir: &Path) -> Option<String> {
+    use std::io::Read;
+    if !dir.join("audit.lock").exists() {
+        return None;
+    }
+    let mut text = String::new();
+    lock_dir(dir)?.read_to_string(&mut text).ok()?;
+    (text.len() == GENESIS_HASH.len()).then_some(text)
+}
+
+/// Appends `line` + newline, syncs it to disk and returns the new file length. Unless the head cache vouches that the file ends
 /// cleanly, a missing final newline (a torn write) is repaired first so the fragment stays on its own line.
-fn append_line(path: &Path, line: &str, file_known_clean: bool) -> Result<(), AppError> {
+fn append_line(path: &Path, line: &str, file_known_clean: bool) -> Result<u64, AppError> {
     let mut f = OpenOptions::new().create(true).append(true).read(true).open(path).map_err(io_err)?;
     let mut out = String::with_capacity(line.len() + 2);
     if !file_known_clean && ends_mid_line(&mut f)? {
@@ -420,7 +451,8 @@ fn append_line(path: &Path, line: &str, file_known_clean: bool) -> Result<(), Ap
     out.push('\n');
     // One write call per line keeps a line intact even if the app dies mid-record.
     f.write_all(out.as_bytes()).map_err(io_err)?;
-    f.sync_data().map_err(io_err)
+    f.sync_data().map_err(io_err)?;
+    Ok(f.metadata().map_err(io_err)?.len())
 }
 
 fn ends_mid_line(f: &mut std::fs::File) -> Result<bool, AppError> {
@@ -532,11 +564,12 @@ fn file_label(path: &Path) -> String {
 /// link to the previous file).
 #[cfg(test)]
 pub fn verify_chain(path: &Path) -> Result<VerifyReport, AppError> {
-    verify_file(path, None).map(|(r, _)| r)
+    verify_file(path, None, &mut None).map(|(r, _)| r)
 }
 
-/// Returns the report and the hash of the file's last good line (for linking the next file).
-fn verify_file(path: &Path, expected_first: Option<&str>) -> Result<(VerifyReport, Option<String>), AppError> {
+/// Returns the report and the hash of the file's last good line (for linking the next file). `head` is
+/// cleared once the line it names is met.
+fn verify_file(path: &Path, expected_first: Option<&str>, head: &mut Option<String>) -> Result<(VerifyReport, Option<String>), AppError> {
     let text = std::fs::read_to_string(path).map_err(io_err)?;
     let numbered: Vec<(usize, &str)> = text.lines().enumerate().map(|(i, l)| (i + 1, l)).filter(|(_, l)| !l.trim().is_empty()).collect();
     let mut expected: Option<String> = expected_first.map(str::to_string);
@@ -549,7 +582,11 @@ fn verify_file(path: &Path, expected_first: Option<&str>) -> Result<(VerifyRepor
                     return Ok((VerifyReport::broken(1, count + 1, path, *no), None));
                 }
                 count += 1;
-                expected = Some(hash_line(line));
+                let hash = hash_line(line);
+                if head.as_ref() == Some(&hash) {
+                    *head = None;
+                }
+                expected = Some(hash);
             }
             Err(_) => {
                 // Unparseable: a torn write if it is the last line, or the next line chains straight
@@ -572,13 +609,17 @@ fn verify_file(path: &Path, expected_first: Option<&str>) -> Result<(VerifyRepor
 }
 
 /// Verifies every file, linking each to the last line of the file before it (whatever months lie between).
+/// The first line must start the chain, and the newest line written must still be there. Someone who
+/// can also rewrite `audit.lock` can hide a cut end: the chain has no secret.
 pub fn verify_dir(dir: &Path) -> Result<VerifyReport, AppError> {
+    // Read first: a line written from here on only makes the log longer.
+    let mut head = read_head(dir);
     let files = list_files(dir)?;
     let mut total_lines = 0usize;
-    let mut prev: Option<String> = None;
+    let mut prev = Some(GENESIS_HASH.to_string());
     let mut torn = Vec::new();
     for (idx, (path, _)) in files.iter().enumerate() {
-        let (mut report, last) = verify_file(path, prev.as_deref())?;
+        let (mut report, last) = verify_file(path, prev.as_deref(), &mut head)?;
         total_lines += report.lines;
         torn.append(&mut report.torn);
         if !report.ok {
@@ -592,6 +633,11 @@ pub fn verify_dir(dir: &Path) -> Result<VerifyReport, AppError> {
         }
     }
     let mut report = VerifyReport::ok(files.len(), total_lines);
+    if head.is_some() {
+        let last = files.last().map_or_else(|| dir.join(file_name(1970, 1)), |(p, _)| p.clone());
+        let lines = std::fs::read_to_string(&last).map_or(0, |t| t.lines().count());
+        report = VerifyReport::broken(files.len(), total_lines, &last, lines + 1);
+    }
     report.torn = torn;
     Ok(report)
 }
@@ -619,6 +665,28 @@ mod tests {
 
     fn only_file(dir: &Path) -> PathBuf {
         list_files(dir).unwrap().remove(0).0
+    }
+
+    #[test]
+    fn lines_cut_off_either_end_are_reported() {
+        let dir = temp_dir("cut");
+        let log = AuditLog::new(dir.clone());
+        for i in 0..4 {
+            log.record(entry("prod", OCT + i)).unwrap();
+        }
+        let path = only_file(&dir);
+        let text = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = text.lines().collect();
+        let write = |l: &[&str]| std::fs::write(&path, l.iter().map(|l| format!("{l}\n")).collect::<String>()).unwrap();
+        write(&lines[..3]);
+        assert_eq!(verify_dir(&dir).unwrap().broken_line, Some(4));
+        write(&lines[1..]);
+        assert_eq!(verify_dir(&dir).unwrap().broken_line, Some(1));
+        write(&lines);
+        assert!(verify_dir(&dir).unwrap().ok);
+        std::fs::remove_file(&path).unwrap();
+        assert!(!verify_dir(&dir).unwrap().ok);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -918,14 +986,27 @@ mod tests {
     }
 
     #[test]
+    fn two_running_copies_of_the_app_keep_one_chain() {
+        let dir = temp_dir("two_writers");
+        let (a, b) = (AuditLog::new(dir.clone()), AuditLog::new(dir.clone()));
+        for i in 0..3 {
+            a.record(entry("prod", OCT + i)).unwrap();
+            b.record(entry("prod", OCT + i)).unwrap();
+        }
+        let r = a.verify().unwrap();
+        assert!(r.ok && r.lines == 6, "{r:?}");
+    }
+
+    #[test]
     fn the_head_cache_avoids_rereading_the_file_per_record() {
         let dir = temp_dir("cache");
         let log = AuditLog::new(dir.clone());
         log.record(entry("prod", OCT)).unwrap();
         let path = only_file(&dir);
-        // Replace the file's content behind the cache's back: the next record chains from the cached
+        // Replace the file's content, same length, behind the cache's back: the next record chains from the cached
         // head (proving no re-read happened); a re-read would have found no valid line and used zeros.
-        std::fs::write(&path, "garbage\n").unwrap();
+        let len = std::fs::metadata(&path).unwrap().len() as usize;
+        std::fs::write(&path, format!("{}\n", "x".repeat(len - 1))).unwrap();
         log.record(entry("prod", OCT + 1)).unwrap();
         let text = std::fs::read_to_string(&path).unwrap();
         let second: AuditEntry = serde_json::from_str(text.lines().nth(1).unwrap()).unwrap();

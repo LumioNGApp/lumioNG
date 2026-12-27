@@ -28,7 +28,7 @@ pub fn bson_to_canonical_string(value: &Bson) -> Result<String, AppError> {
     serde_json::to_string(&v).map_err(|e| AppError::Serialize(e.to_string()))
 }
 
-/// Type tag + display text for one BSON value (CSV/SQL cell formatting); Binary is a summary, object/array get full canonical JSON.
+/// Type tag + display text for one BSON value (CSV/SQL cell formatting); a UUID is its usual text, other binary / object / array get full canonical JSON.
 pub fn describe_bson(b: &Bson) -> (&'static str, String) {
     match b {
         Bson::Null => ("null", "null".to_string()),
@@ -56,16 +56,14 @@ fn extjson_wrapper_string(b: &Bson, key: &str) -> String {
         .to_string()
 }
 
-/// Extracts base64 length from a Binary value's canonical ExtJSON representation, returning e.g. "Binary(4 b64 chars)".
 fn binary_display(b: &Bson) -> String {
-    let extjson = b.clone().into_canonical_extjson();
-    let len = extjson
-        .get("$binary")
-        .and_then(|binary_obj| binary_obj.get("base64"))
-        .and_then(|base64_val| base64_val.as_str())
-        .map(|s| s.len())
-        .unwrap_or(0);
-    format!("Binary({len} b64 chars)")
+    match b {
+        Bson::Binary(bin) if bin.subtype == mongodb::bson::spec::BinarySubtype::Uuid && bin.bytes.len() == 16 => {
+            let h: String = bin.bytes.iter().map(|x| format!("{x:02x}")).collect();
+            format!("{}-{}-{}-{}-{}", &h[..8], &h[8..12], &h[12..16], &h[16..20], &h[20..])
+        }
+        _ => bson_to_canonical_string(b).unwrap_or_default(),
+    }
 }
 
 /// Formats a Unix millisecond timestamp as `Date.prototype.toISOString()` would (hand-rolled since `DateTime::try_to_rfc3339_string()` omits sub-second zeros).
@@ -272,11 +270,10 @@ mod tests {
     }
 
     #[test]
-    fn describe_bson_binary_is_a_summary_not_full_json() {
-        // Binary values are summarized as "Binary(N b64 chars)", not the full canonical JSON.
-        // 3 raw bytes encode to exactly 4 base64 characters (3 % 3 == 0, no padding needed).
-        let b = Bson::Binary(Binary { subtype: mongodb::bson::spec::BinarySubtype::Generic, bytes: vec![1, 2, 3] });
-        assert_eq!(describe_bson(&b), ("binary", "Binary(4 b64 chars)".to_string()));
+    fn describe_bson_binary_keeps_the_value() {
+        let bin = |subtype, bytes: Vec<u8>| describe_bson(&Bson::Binary(Binary { subtype, bytes })).1;
+        assert_eq!(bin(BinarySubtype::Generic, vec![1, 2, 3]), r#"{"$binary":{"base64":"AQID","subType":"00"}}"#);
+        assert_eq!(bin(BinarySubtype::Uuid, (0..16).collect()), "00010203-0405-0607-0809-0a0b0c0d0e0f");
     }
 
     #[test]

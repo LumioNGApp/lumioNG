@@ -209,7 +209,9 @@ pub(crate) async fn guard_replacement(
 /// Refuses an `update_one` that would overwrite, unset, rename or rewrite an encrypted field (the
 /// stored ciphertext cannot be edited in place), unless the path was confirmed as plain text.
 pub(crate) async fn guard_update(raw: &Client, db: &str, coll: &str, filter: &Document, update: &Document, plaintext_ok: &[String]) -> Result<(), AppError> {
-    let Some(old_raw) = raw.database(db).collection::<Document>(coll).find_one(filter.clone()).await? else { return Ok(()) };
+    // By _id alone: a condition on a decrypted value would not find the stored document.
+    let stored = filter.get("_id").map_or_else(|| filter.clone(), |id| mongodb::bson::doc! { "_id": id });
+    let Some(old_raw) = raw.database(db).collection::<Document>(coll).find_one(stored).await? else { return Ok(()) };
     let pending: Vec<String> = update_conflicts(update, &old_raw).into_iter().filter(|p| !plaintext_ok.contains(p)).collect();
     if pending.is_empty() { Ok(()) } else { Err(AppError::Query(format!("{PLAINTEXT_REQUIRED}{}", pending.join(",")))) }
 }

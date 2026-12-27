@@ -1,40 +1,55 @@
 //! Read-path bindings: `__find`, `__aggregate`, `__count`, `__distinct`, `__listCollections`, and cursor paging (`__cursorFetch`/`__cursorClose`).
-use super::{pipeline_writes, run_blocking, HostCtx};
-use mongodb::bson::Document;
+use super::{pipeline_writes, run_blocking, run_to_end, HostCtx};
+use crate::error::AppError;
+use mongodb::bson::{Bson, Document};
 use rquickjs::{Ctx, Function, Result as JsResult};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 // ── __find ───────────────────────────────────────────────────────────────────
 
-/// Reads a Bson field as `i64` whether the JS-side value arrived tagged `Int64` or `Int32`.
-fn as_i64(v: Option<&mongodb::bson::Bson>) -> Option<i64> {
-    use mongodb::bson::Bson;
-    match v {
-        Some(Bson::Int64(n)) => Some(*n),
-        Some(Bson::Int32(n)) => Some(*n as i64),
-        _ => None,
+const FIND_OPTIONS: &[&str] = &[
+    "sort", "limit", "skip", "projection", "hint", "collation", "allowDiskUse", "allowPartialResults", "batchSize",
+    "comment", "let", "max", "min", "noCursorTimeout", "returnKey", "showRecordId", "readConcern",
+];
+const AGGREGATE_OPTIONS: &[&str] = &[
+    "allowDiskUse", "batchSize", "bypassDocumentValidation", "collation", "comment", "hint", "let", "readConcern", "writeConcern",
+];
+
+/// Driver options from a script's options document, plus its `maxTimeMS`. A name outside `allowed`
+/// is an error: ignoring it would silently run a different query.
+fn read_options<T: serde::de::DeserializeOwned>(opts_json: &str, allowed: &[&str]) -> Result<(T, Option<Duration>), AppError> {
+    let mut opts = crate::json_bson::canonical_string_to_doc(opts_json)?;
+    let max_time = match opts.remove("maxTimeMS") {
+        None | Some(Bson::Null) => None,
+        Some(Bson::Int32(n)) if n >= 0 => Some(n as u64),
+        Some(Bson::Int64(n)) if n >= 0 => Some(n as u64),
+        Some(_) => return Err(AppError::Query("maxTimeMS must be a non-negative whole number".into())),
+    };
+    if let Some(name) = opts.keys().find(|k| !allowed.contains(&k.as_str())) {
+        return Err(AppError::Query(format!("option \"{name}\" is not supported in LumioNG")));
     }
+    let parsed = mongodb::bson::from_document(opts).map_err(|e| AppError::Query(format!("invalid options: {e}")))?;
+    Ok((parsed, max_time.map(Duration::from_millis)))
 }
 
-/// Maps the JS-side find options doc onto a driver `FindOptions`; unit-testable in isolation.
-fn apply_find_options(opts_doc: Option<&Document>, find_opts: &mut mongodb::options::FindOptions) {
-    use mongodb::bson::Bson;
-    let Some(o) = opts_doc else { return };
-    if let Some(ms) = as_i64(o.get("maxTimeMS")) {
-        find_opts.max_time = Some(std::time::Duration::from_millis(ms as u64));
+/// The caller's `maxTimeMS`, else what is left of the run.
+fn max_time_or_remaining(h: &HostCtx, asked: Option<Duration>) -> Option<Duration> {
+    asked.or_else(|| Some(h.deadline.saturating_duration_since(Instant::now())).filter(|d| !d.is_zero()))
+}
+
+/// First batch of a just-opened cursor as the prelude's reply; keeps the cursor when more rows remain.
+async fn open_reply(h: &HostCtx, mut cursor: mongodb::Cursor<Document>) -> Result<String, AppError> {
+    let batch_size = if h.cap == 0 { 101 } else { h.cap.min(101) };
+    // Drain on the owned cursor (never across the RefCell borrow via `.await`), bytes-capped so huge documents can't fill one giant batch.
+    let (rows, exhausted) = crate::script::cursors::CursorStore::drain(&mut cursor, batch_size, crate::script::cursors::MAX_DRAIN_BYTES).await?;
+    let mut store = h.cursors.borrow_mut();
+    let handle_id = store.next_handle();
+    if !exhausted {
+        store.put(handle_id, cursor);
     }
-    if let Some(Bson::Document(sort)) = o.get("sort") {
-        find_opts.sort = Some(sort.clone());
-    }
-    if let Some(l) = as_i64(o.get("limit")) {
-        find_opts.limit = Some(l);
-    }
-    if let Some(s) = as_i64(o.get("skip")) {
-        find_opts.skip = Some(s as u64);
-    }
-    if let Some(Bson::Document(proj)) = o.get("projection") {
-        find_opts.projection = Some(proj.clone());
-    }
+    let rows_json = rows.join(",");
+    let bytes = rows_json.len();
+    Ok(format!(r#"{{"handle":{handle_id},"rows":[{rows_json}],"exhausted":{exhausted},"bytes":{bytes}}}"#))
 }
 
 pub(super) fn bind_find(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
@@ -50,51 +65,12 @@ pub(super) fn bind_find(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
               -> JsResult<String> {
             let h = h.clone();
             run_blocking(h.clone(), &ctx, async move {
-                use crate::json_bson::canonical_string_to_doc;
-                use mongodb::options::FindOptions;
-
-                let filter = canonical_string_to_doc(&filter_json)?;
-                let opts_doc = canonical_string_to_doc(&options_json).ok();
-
+                let filter = crate::json_bson::canonical_string_to_doc(&filter_json)?;
+                let (mut find_opts, asked) = read_options::<mongodb::options::FindOptions>(&options_json, FIND_OPTIONS)?;
+                find_opts.max_time = max_time_or_remaining(&h, asked);
                 let collection = h.client.database(&db).collection::<Document>(&coll);
-
-                let mut find_opts = FindOptions::default();
-                apply_find_options(opts_doc.as_ref(), &mut find_opts);
-
-                // Inject default maxTimeMS from deadline if not set by caller
-                if find_opts.max_time.is_none() {
-                    let remaining = h.deadline.saturating_duration_since(Instant::now());
-                    if !remaining.is_zero() {
-                        find_opts.max_time = Some(remaining);
-                    }
-                }
-
-                let mut cursor = collection.find(filter).with_options(find_opts).await?;
-
-                let batch_size = if h.cap == 0 { 101 } else { h.cap.min(101) };
-                // Drain the first batch on the owned cursor (never across the RefCell borrow via `.await`), bytes-capped so huge documents can't fill one giant batch.
-                let (rows, exhausted) = crate::script::cursors::CursorStore::drain(
-                    &mut cursor, batch_size, crate::script::cursors::MAX_DRAIN_BYTES,
-                )
-                .await?;
-                let handle_id = {
-                    let mut store = h.cursors.borrow_mut();
-                    let id = store.next_handle();
-                    if !exhausted {
-                        store.put(id, cursor);
-                    }
-                    id
-                };
-
-                let rows_json = rows
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let bytes = rows_json.len();
-                Ok::<String, crate::error::AppError>(format!(
-                    r#"{{"handle":{handle_id},"rows":[{rows_json}],"exhausted":{exhausted},"bytes":{bytes}}}"#
-                ))
+                let cursor = collection.find(filter).with_options(find_opts).await?;
+                open_reply(&h, cursor).await
             })
         },
     )?;
@@ -116,72 +92,33 @@ pub(super) fn bind_aggregate(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
               options_json: String|
               -> JsResult<String> {
             let h = h.clone();
-            run_blocking(h.clone(), &ctx, async move {
-                use crate::json_bson::canonical_string_to_doc_array;
-                use crate::json_bson::canonical_string_to_doc;
-                use mongodb::bson::Bson;
-                use mongodb::options::AggregateOptions;
-
-                let pipeline =
-                    canonical_string_to_doc_array(&pipeline_json, "pipeline must be array", "pipeline stage must be a document")?;
-
+            run_to_end(h.clone(), &ctx, async move {
+                let pipeline = crate::json_bson::canonical_string_to_doc_array(
+                    &pipeline_json, "pipeline must be array", "pipeline stage must be a document",
+                )?;
                 if h.read_only && pipeline_writes(&pipeline) {
-                    return Err(crate::error::AppError::Query("Connection is read-only".into()));
+                    return Err(AppError::Query("Connection is read-only".into()));
                 }
-
-                let opts_doc = canonical_string_to_doc(&options_json).ok();
-
-                let collection = h.client.database(&db).collection::<Document>(&coll);
-
-                let mut agg_opts = AggregateOptions::default();
-                if let Some(ref o) = opts_doc {
-                    if let Some(Bson::Int64(ms)) = o.get("maxTimeMS") {
-                        agg_opts.max_time = Some(std::time::Duration::from_millis(*ms as u64));
-                    } else if let Some(Bson::Int32(ms)) = o.get("maxTimeMS") {
-                        agg_opts.max_time = Some(std::time::Duration::from_millis(*ms as u64));
-                    }
-                }
-
-                // Inject default maxTimeMS from deadline if not set by caller
-                if agg_opts.max_time.is_none() {
-                    let remaining = h.deadline.saturating_duration_since(Instant::now());
-                    if !remaining.is_zero() {
-                        agg_opts.max_time = Some(remaining);
-                    }
-                }
+                let (mut agg_opts, asked) = read_options::<mongodb::options::AggregateOptions>(&options_json, AGGREGATE_OPTIONS)?;
+                agg_opts.max_time = max_time_or_remaining(&h, asked);
 
                 // $out/$merge executes when the command is issued: audit it against its destination.
                 let write_target = crate::audit::pipeline_write_target(&pipeline, &db, &coll);
-                let started = collection.aggregate(pipeline).with_options(agg_opts).await.map_err(crate::error::AppError::from);
+                let database = h.client.database(&db);
+                // An empty collection name is `db.aggregate()`: a database-level pipeline.
+                let started = h
+                    .interruptible(async {
+                        Ok(if coll.is_empty() {
+                            database.aggregate(pipeline).with_options(agg_opts).await?
+                        } else {
+                            database.collection::<Document>(&coll).aggregate(pipeline).with_options(agg_opts).await?
+                        })
+                    })
+                    .await;
                 if let Some((op, ns)) = write_target {
                     super::audit_write(&h, op, &ns, None, &started.as_ref().map(|_| None));
                 }
-                let mut cursor = started?;
-
-                let batch_size = if h.cap == 0 { 101 } else { h.cap.min(101) };
-                // Drain on the owned cursor first (no RefCell across await), bytes-capped so huge documents can't fill one giant batch.
-                let (rows, exhausted) = crate::script::cursors::CursorStore::drain(
-                    &mut cursor, batch_size, crate::script::cursors::MAX_DRAIN_BYTES,
-                )
-                .await?;
-                let handle_id = {
-                    let mut store = h.cursors.borrow_mut();
-                    let id = store.next_handle();
-                    if !exhausted {
-                        store.put(id, cursor);
-                    }
-                    id
-                };
-
-                let rows_json = rows
-                    .iter()
-                    .map(|s| s.as_str())
-                    .collect::<Vec<_>>()
-                    .join(",");
-                let bytes = rows_json.len();
-                Ok::<String, crate::error::AppError>(format!(
-                    r#"{{"handle":{handle_id},"rows":[{rows_json}],"exhausted":{exhausted},"bytes":{bytes}}}"#
-                ))
+                h.interruptible(open_reply(&h, started?)).await
             })
         },
     )?;
@@ -270,6 +207,30 @@ pub(super) fn bind_list_collections(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()
         },
     )?;
     ctx.globals().set("__listCollections", f)?;
+    Ok(())
+}
+
+// ── __cursorCommand ───────────────────────────────────────────────────────────
+
+/// Runs a read command that replies with a cursor (listCollections, listIndexes) so every batch can be fetched.
+pub(super) fn bind_cursor_command(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
+    let h = host.clone();
+    // args: db, cmdJson
+    let f = Function::new(
+        ctx.clone(),
+        move |ctx: Ctx<'_>, db: String, cmd_json: String| -> JsResult<String> {
+            let h = h.clone();
+            run_blocking(h.clone(), &ctx, async move {
+                let cmd = crate::json_bson::canonical_string_to_doc(&cmd_json)?;
+                if super::command_kind(&cmd) != super::CommandKind::Read {
+                    return Err(AppError::Query("not a read command".into()));
+                }
+                let cursor = h.client.database(&db).run_cursor_command(cmd).await?;
+                open_reply(&h, cursor).await
+            })
+        },
+    )?;
+    ctx.globals().set("__cursorCommand", f)?;
     Ok(())
 }
 
@@ -411,13 +372,13 @@ globalThis.__DBNAME = "testdb";
 "#;
 
     #[test]
-    fn to_array_stops_draining_once_cap_already_met() {
+    fn a_displayed_cursor_stops_draining_once_cap_already_met() {
         let rt = Runtime::new().unwrap();
         let ctx = Context::full(&rt).unwrap();
         let (rows, fetches) = ctx.with(|ctx| {
             ctx.eval::<(), _>(CAP_STUBS).unwrap();
             ctx.eval::<(), _>(PRELUDE).unwrap();
-            ctx.eval::<(), _>(r#"globalThis.__r = db.c.find().toArray();"#).unwrap();
+            ctx.eval::<(), _>(r#"globalThis.__r = __finalize(db.c.find({}, {_id: 0})).rows;"#).unwrap();
             let rows: i32 = ctx.eval("__r.length").unwrap();
             let fetches: i32 = ctx.eval("__fetchCount").unwrap();
             (rows, fetches)
@@ -458,21 +419,21 @@ globalThis.__DBNAME = "testdb";
 "#;
 
     #[test]
-    fn to_array_stops_draining_once_byte_cap_exceeded() {
+    fn past_the_byte_cap_a_displayed_cursor_stops_and_to_array_throws() {
         let rt = Runtime::new().unwrap();
         let ctx = Context::full(&rt).unwrap();
-        let (rows, fetches, capped) = ctx.with(|ctx| {
+        let (rows, fetches, capped, err) = ctx.with(|ctx| {
             ctx.eval::<(), _>(BYTE_CAP_STUBS).unwrap();
             ctx.eval::<(), _>(PRELUDE).unwrap();
-            ctx.eval::<(), _>(r#"globalThis.__c = db.c.find(); globalThis.__r = __c.toArray();"#).unwrap();
-            let rows: i32 = ctx.eval("__r.length").unwrap();
+            ctx.eval::<(), _>(r#"globalThis.__r = __finalize(db.c.find({}, {_id: 0}));"#).unwrap();
+            let rows: i32 = ctx.eval("__r.rows.length").unwrap();
             let fetches: i32 = ctx.eval("__fetchCount").unwrap();
-            let capped: bool = ctx.eval("__c._capped").unwrap();
-            (rows, fetches, capped)
+            let capped: bool = ctx.eval("__r.capped").unwrap();
+            let err: String = ctx.eval("var e = ''; try { db.c.find().toArray(); } catch (x) { e = x.message; } e").unwrap();
+            (rows, fetches, capped, err)
         });
-        assert_eq!(rows, 1, "should stop after the first oversized batch");
-        assert_eq!(fetches, 0, "cursorFetch must not run once the byte cap is already exceeded");
-        assert!(capped, "cursor should report it stopped before natural exhaustion");
+        assert_eq!((rows, fetches, capped), (1, 0, true), "stops after the first oversized batch and says so");
+        assert!(err.contains("too large"), "a script must not get a shortened array: {err:?}");
     }
 
     #[test]
@@ -733,39 +694,30 @@ globalThis.__DBNAME = "testdb";
 }
 
 #[cfg(test)]
-mod find_options_tests {
+mod read_options_tests {
     use super::*;
     use mongodb::bson::doc;
-    use mongodb::options::FindOptions;
+    use mongodb::options::{AggregateOptions, FindOptions};
 
     #[test]
-    fn projection_is_mapped_onto_find_options() {
-        let opts_doc = doc! { "projection": { "name": 1, "_id": 0 } };
-        let mut find_opts = FindOptions::default();
-        apply_find_options(Some(&opts_doc), &mut find_opts);
-        assert_eq!(find_opts.projection, Some(doc! { "name": 1, "_id": 0 }));
+    fn find_options_reach_the_driver() {
+        let json = r#"{"sort":{"a":-1},"limit":5,"skip":2,"projection":{"a":1},"hint":"a_1","collation":{"locale":"en","strength":2},"maxTimeMS":50}"#;
+        let (o, max) = read_options::<FindOptions>(json, FIND_OPTIONS).unwrap();
+        assert_eq!((o.sort, o.limit, o.skip, o.projection), (Some(doc! { "a": -1 }), Some(5), Some(2), Some(doc! { "a": 1 })));
+        assert!(o.hint.is_some() && o.collation.is_some());
+        assert_eq!(max, Some(Duration::from_millis(50)));
     }
 
     #[test]
-    fn sort_limit_skip_are_still_mapped_alongside_projection() {
-        let opts_doc = doc! {
-            "sort": { "a": -1 },
-            "limit": 5i32,
-            "skip": 2i32,
-            "projection": { "a": 1 },
-        };
-        let mut find_opts = FindOptions::default();
-        apply_find_options(Some(&opts_doc), &mut find_opts);
-        assert_eq!(find_opts.sort, Some(doc! { "a": -1 }));
-        assert_eq!(find_opts.limit, Some(5));
-        assert_eq!(find_opts.skip, Some(2));
-        assert_eq!(find_opts.projection, Some(doc! { "a": 1 }));
+    fn aggregate_options_reach_the_driver() {
+        let (o, _) = read_options::<AggregateOptions>(r#"{"allowDiskUse":true,"let":{"x":1}}"#, AGGREGATE_OPTIONS).unwrap();
+        assert_eq!((o.allow_disk_use, o.let_vars), (Some(true), Some(doc! { "x": 1 })));
     }
 
     #[test]
-    fn no_options_leaves_defaults() {
-        let mut find_opts = FindOptions::default();
-        apply_find_options(None, &mut find_opts);
-        assert_eq!(find_opts.projection, None);
+    fn unknown_or_malformed_options_are_errors() {
+        assert!(read_options::<FindOptions>(r#"{"colation":{}}"#, FIND_OPTIONS).unwrap_err().to_string().contains("colation"));
+        assert!(read_options::<FindOptions>(r#"{"maxTimeMS":"5"}"#, FIND_OPTIONS).is_err());
+        assert!(read_options::<FindOptions>("{}", FIND_OPTIONS).unwrap().1.is_none());
     }
 }

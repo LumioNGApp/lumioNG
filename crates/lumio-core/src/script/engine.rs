@@ -263,7 +263,7 @@ pub fn run(
                 .map_err(|e| e.to_string())?;
 
             let eval_src =
-                format!("{PRELUDE}\nJSON.stringify(__finalize((0,eval)(__USER_SRC)))");
+                format!("{PRELUDE}\n__stringify(__finalize((0,eval)(__USER_SRC)), true)");
 
             use rquickjs::CatchResultExt;
             let eval_result: Result<String, String> = match ctx

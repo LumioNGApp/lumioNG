@@ -6,3 +6,5 @@ pub mod outcome;
 pub mod scan;
 #[cfg(test)]
 mod compat_doc;
+#[cfg(test)]
+mod live_tests;

@@ -17,6 +17,17 @@ fn read_byte<R: BufRead>(r: &mut R) -> Result<Option<u8>, String> {
     }
 }
 
+/// `COPY … FROM stdin`: its rows follow the `;` as plain lines (pg_dump's default format).
+fn copies_from_stdin(text: &str) -> bool {
+    let t = text.to_ascii_uppercase();
+    t.starts_with("COPY ") && t.contains(" FROM STDIN")
+}
+
+/// Whether the string opening after `out` is a PostgreSQL `E'…'` (backslash escapes).
+fn is_escape_string(out: &[u8]) -> bool {
+    matches!(out, [.., p, b'E' | b'e'] if !p.is_ascii_alphanumeric() && *p != b'_')
+}
+
 fn finish_text(out: &[u8]) -> Option<String> {
     let text = String::from_utf8_lossy(out).trim().to_string();
     if text.is_empty() {
@@ -31,11 +42,37 @@ fn finish_text(out: &[u8]) -> Option<String> {
 pub struct SqlStatementReader<R> {
     reader: R,
     done: bool,
+    mysql: bool,
+    /// The statement just returned held bytes that are not UTF-8 (raw binary): its text is damaged.
+    pub lossy: bool,
 }
 
 impl<R: BufRead> SqlStatementReader<R> {
     pub fn new(reader: R) -> Self {
-        Self { reader, done: false }
+        Self { reader, done: false, mysql: false, lossy: false }
+    }
+
+    /// MySQL text: `\` escapes inside strings, and `#` starts a comment.
+    pub fn mysql(mut self, on: bool) -> Self {
+        self.mysql = on;
+        self
+    }
+
+    fn finish(&mut self, out: &[u8]) -> Option<String> {
+        self.lossy = std::str::from_utf8(out).is_err();
+        finish_text(out)
+    }
+
+    /// Skips the data lines of a `COPY … FROM stdin`, up to and including `\.`.
+    fn skip_copy_data(&mut self) -> Result<(), String> {
+        self.skip_line_comment()?; // the rest of the statement's own line
+        let mut line = Vec::new();
+        loop {
+            line.clear();
+            if self.reader.read_until(b'\n', &mut line).map_err(|e| e.to_string())? == 0 || line.trim_ascii_end() == b"\\." {
+                return Ok(());
+            }
+        }
     }
 
     /// Returns the next statement's raw text (trailing `;` excluded, trimmed), or `None` at EOF; a trailing statement with
@@ -46,19 +83,22 @@ impl<R: BufRead> SqlStatementReader<R> {
         }
         let mut out: Vec<u8> = Vec::new();
         let mut quote: Option<u8> = None;
+        let mut escapes = false;
         loop {
             let Some(b) = peek_byte(&mut self.reader)? else {
                 self.done = true;
                 if quote.is_some() {
                     return Err("unterminated quoted string or identifier at end of file".to_string());
                 }
-                return Ok(finish_text(&out));
+                return Ok(self.finish(&out));
             };
 
             if let Some(q) = quote {
                 read_byte(&mut self.reader)?;
                 out.push(b);
-                if b == q {
+                if b == b'\\' && escapes {
+                    out.extend(read_byte(&mut self.reader)?);
+                } else if b == q {
                     if peek_byte(&mut self.reader)? == Some(q) {
                         read_byte(&mut self.reader)?;
                         out.push(q);
@@ -72,9 +112,11 @@ impl<R: BufRead> SqlStatementReader<R> {
             match b {
                 b'\'' | b'"' | b'`' => {
                     quote = Some(b);
+                    escapes = b != b'`' && (self.mysql || is_escape_string(&out));
                     read_byte(&mut self.reader)?;
                     out.push(b);
                 }
+                b'#' if self.mysql => self.skip_line_comment()?,
                 b'-' => {
                     read_byte(&mut self.reader)?;
                     if peek_byte(&mut self.reader)? == Some(b'-') {
@@ -95,7 +137,10 @@ impl<R: BufRead> SqlStatementReader<R> {
                 }
                 b';' => {
                     read_byte(&mut self.reader)?;
-                    if let Some(text) = finish_text(&out) {
+                    if let Some(text) = self.finish(&out) {
+                        if copies_from_stdin(&text) {
+                            self.skip_copy_data()?;
+                        }
                         return Ok(Some(text));
                     }
                     out.clear();
@@ -226,6 +271,32 @@ mod tests {
     fn a_minus_not_followed_by_another_minus_is_not_treated_as_a_comment() {
         let out = statements("INSERT INTO t VALUES (-5);").unwrap();
         assert_eq!(out, vec!["INSERT INTO t VALUES (-5)".to_string()]);
+    }
+
+    #[test]
+    fn a_backslash_escapes_a_quote_in_mysql_text_only() {
+        let sql = r"INSERT INTO t VALUES ('it\'s; ok', 'C:\\'); SELECT 1 # note; x
+;";
+        let mut r = SqlStatementReader::new(Cursor::new(sql.as_bytes())).mysql(true);
+        assert_eq!(r.next_statement().unwrap().unwrap(), r"INSERT INTO t VALUES ('it\'s; ok', 'C:\\')");
+        assert_eq!(r.next_statement().unwrap().unwrap(), "SELECT 1");
+        assert_eq!(statements(r"INSERT INTO t VALUES ('C:\'); SELECT 1;").unwrap().len(), 2, "standard SQL: a plain character");
+        assert_eq!(statements(r"INSERT INTO t VALUES (E'it\'s; ok'); SELECT 1;").unwrap().len(), 2, "PostgreSQL E'' strings escape");
+    }
+
+    #[test]
+    fn the_data_lines_of_a_copy_are_not_read_as_sql() {
+        let out = statements("COPY public.t (a) FROM stdin;\nit's; one\n\\.\nSELECT 1;").unwrap();
+        assert_eq!(out, vec!["COPY public.t (a) FROM stdin".to_string(), "SELECT 1".to_string()]);
+    }
+
+    #[test]
+    fn a_statement_with_raw_bytes_is_marked_lossy() {
+        let mut r = SqlStatementReader::new(Cursor::new(b"INSERT INTO t VALUES ('\xff\xfe'); SELECT 1;".to_vec()));
+        r.next_statement().unwrap();
+        assert!(r.lossy);
+        r.next_statement().unwrap();
+        assert!(!r.lossy);
     }
 
     #[test]

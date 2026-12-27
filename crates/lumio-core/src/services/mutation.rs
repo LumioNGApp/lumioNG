@@ -1,4 +1,4 @@
-use crate::bson_json::bson_to_canonical_string;
+use crate::bson_json::{bson_to_canonical_string, doc_to_canonical_string};
 use crate::error::AppError;
 use crate::json_bson::{canonical_string_to_bson, canonical_string_to_doc, canonical_string_to_doc_array};
 use crate::state::AppState;
@@ -57,6 +57,19 @@ fn ensure_id_unchanged(
     Ok(())
 }
 
+/// Marks a replace refused because the document is no longer the one the editor opened.
+pub const DOCUMENT_CHANGED: &str = "document_changed_elsewhere";
+
+/// Refuses to replace `now` when it is not the document `expected_json` the editor started from.
+fn ensure_not_changed(now: &Document, expected_json: &str) -> Result<(), AppError> {
+    // Compared as canonical text, so NaN equals itself.
+    let expected = doc_to_canonical_string(canonical_string_to_doc(expected_json)?)?;
+    if doc_to_canonical_string(now.clone())? == expected {
+        return Ok(());
+    }
+    Err(AppError::Query(DOCUMENT_CHANGED.into()))
+}
+
 /// Guard against destructive bulk operations on an empty filter unless explicitly confirmed.
 pub(crate) fn ensure_filter_allowed(filter: &Document, allow_all: bool) -> Result<(), AppError> {
     if filter.is_empty() && !allow_all {
@@ -100,12 +113,16 @@ pub async fn insert_document(
     .await?;
     bson_to_canonical_string(&res.inserted_id)
 }
+/// Replaces one document by `_id`. `expected`: the document as the editor opened it; when the stored
+/// one differs the write is refused with [`DOCUMENT_CHANGED`] (`None` overwrites).
+#[allow(clippy::too_many_arguments)]
 pub async fn replace_document(
     session_id: String,
     db: String,
     coll: String,
     id_json: String,
     doc_json: String,
+    expected: Option<String>,
     // Encrypted paths the user confirmed to store as plain text (CSFLE sessions only; see `csfle_guard::restore_ciphertext`).
     store_plaintext: Option<Vec<String>>,
     state: State<'_, AppState>,
@@ -120,6 +137,16 @@ pub async fn replace_document(
 
     let collection = client.database(&db).collection::<Document>(&coll);
     let filter = doc! { "_id": id_bson };
+    if let Some(expected) = expected {
+        let (client, raw) = state.client_pair(&session_id).await?;
+        let read = |client: mongodb::Client| {
+            let (db, coll, filter) = (db.clone(), coll.clone(), filter.clone());
+            async move { Ok(client.database(&db).collection::<Document>(&coll).find_one(filter).await?) }
+        };
+        let now = super::csfle::read_with_fallback(client, raw, read).await.0?;
+        let now = now.ok_or_else(|| AppError::Query("document no longer exists".into()))?;
+        ensure_not_changed(&now, &expected)?;
+    }
     // The editor shows decrypted values: put the stored ciphertext back for every encrypted field left
     // unchanged, and refuse (unless confirmed) to turn a changed one into plain text.
     let new_doc = match state.client_pair(&session_id).await?.1 {
@@ -293,6 +320,17 @@ mod tests {
     use super::*;
     use crate::error::AppError;
     use mongodb::bson::{doc, oid::ObjectId, Bson};
+
+    #[test]
+    fn a_replace_is_refused_when_the_document_changed_since_it_was_read() {
+        let opened = r#"{"_id":{"$numberInt":"1"},"a":{"$numberInt":"1"},"n":{"$numberDouble":"NaN"}}"#;
+        let same = doc! { "_id": 1, "a": 1, "n": f64::NAN };
+        assert!(ensure_not_changed(&same, opened).is_ok());
+        for now in [doc! { "_id": 1, "a": 2, "n": f64::NAN }, doc! { "_id": 1, "a": 1, "n": f64::NAN, "b": 1 }, doc! { "_id": 1, "a": 1_i64, "n": f64::NAN }] {
+            let e = ensure_not_changed(&now, opened).unwrap_err().to_string();
+            assert!(e.contains(DOCUMENT_CHANGED), "{e}");
+        }
+    }
 
     #[test]
     fn matching_id_is_ok() {

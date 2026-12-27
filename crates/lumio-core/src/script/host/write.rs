@@ -1,33 +1,34 @@
 //! `__write` binding: parses the batched write-op payload from `prelude.js` and applies each op via the driver, gated by [`crate::error::ensure_writable`].
-use super::{audit_write, run_blocking, HostCtx};
+use super::{audit_write, run_to_end, HostCtx};
 use crate::error::ensure_writable;
-use mongodb::bson::{Bson, Document};
+use mongodb::bson::{doc, Bson, Document};
+use mongodb::options::{DeleteOptions, InsertManyOptions, InsertOneOptions, ReplaceOptions, UpdateModifications, UpdateOptions};
 use rquickjs::{Ctx, Function, Result as JsResult};
 
 // ── Write helpers ─────────────────────────────────────────────────────────────
 
 /// One parsed write op (BSON already materialized).
 pub(crate) enum WriteOp {
-    InsertOne(Document),
-    InsertMany(Vec<Document>),
-    UpdateOne { filter: Document, update: Document, upsert: bool, array_filters: Option<Vec<Document>> },
-    UpdateMany { filter: Document, update: Document, upsert: bool, array_filters: Option<Vec<Document>> },
-    ReplaceOne { filter: Document, replacement: Document, upsert: bool },
-    DeleteOne(Document),
-    DeleteMany(Document),
+    InsertOne(Document, InsertOneOptions),
+    InsertMany(Vec<Document>, InsertManyOptions),
+    UpdateOne { filter: Document, update: UpdateModifications, options: UpdateOptions },
+    UpdateMany { filter: Document, update: UpdateModifications, options: Document },
+    ReplaceOne { filter: Document, replacement: Document, options: ReplaceOptions },
+    DeleteOne(Document, DeleteOptions),
+    DeleteMany(Document, Document),
 }
 
 impl WriteOp {
     /// Operation name and (for ops that have one) the filter, as recorded in the audit log.
     pub(crate) fn audit_info(&self) -> (&'static str, Option<Document>) {
         match self {
-            WriteOp::InsertOne(_) => ("insertOne", None),
-            WriteOp::InsertMany(_) => ("insertMany", None),
+            WriteOp::InsertOne(..) => ("insertOne", None),
+            WriteOp::InsertMany(..) => ("insertMany", None),
             WriteOp::UpdateOne { filter, .. } => ("updateOne", Some(filter.clone())),
             WriteOp::UpdateMany { filter, .. } => ("updateMany", Some(filter.clone())),
             WriteOp::ReplaceOne { filter, .. } => ("replaceOne", Some(filter.clone())),
-            WriteOp::DeleteOne(f) => ("deleteOne", Some(f.clone())),
-            WriteOp::DeleteMany(f) => ("deleteMany", Some(f.clone())),
+            WriteOp::DeleteOne(f, _) => ("deleteOne", Some(f.clone())),
+            WriteOp::DeleteMany(f, _) => ("deleteMany", Some(f.clone())),
         }
     }
 }
@@ -56,19 +57,72 @@ impl WriteAccum {
     }
 }
 
-fn opt_bool(d: &Document, k: &str) -> bool {
-    matches!(d.get(k), Some(Bson::Boolean(true)))
+/// The op's `options` as driver options (the prelude already refused unknown names).
+fn options<T: serde::de::DeserializeOwned>(d: &Document) -> Result<T, crate::error::AppError> {
+    let opts = d.get_document("options").cloned().unwrap_or_default();
+    mongodb::bson::from_document(opts).map_err(|e| crate::error::AppError::Query(format!("invalid write options: {e}")))
+}
+
+/// [`options`] kept as given, for ops sent as raw commands.
+fn raw_options<T: serde::de::DeserializeOwned>(d: &Document) -> Result<Document, crate::error::AppError> {
+    options::<T>(d)?;
+    Ok(d.get_document("options").cloned().unwrap_or_default())
+}
+
+/// An `update` / `delete` of every match: unlike the driver's calls, the command carries a time limit,
+/// so the server stops with the script. `entry` is the one statement, without its options.
+fn many_command(name: &str, coll: &str, list: &str, mut entry: Document, options: Document, max_ms: i64) -> Document {
+    let mut cmd = doc! { name: coll };
+    let mut top = Document::new();
+    for (k, v) in options {
+        if matches!(k.as_str(), "let" | "comment" | "writeConcern" | "bypassDocumentValidation") { top.insert(k, v) } else { entry.insert(k, v) };
+    }
+    cmd.insert(list, vec![entry]);
+    cmd.extend(top);
+    cmd.insert("maxTimeMS", max_ms);
+    cmd
+}
+
+/// Runs a [`many_command`]; errors inside a successful reply are errors too.
+async fn run_many(h: &HostCtx, db: &str, coll: &mongodb::Collection<Document>, mut cmd: Document) -> Result<Document, crate::error::AppError> {
+    // The connection string's write concern applies to the driver's own calls only.
+    if let (false, Some(w)) = (cmd.contains_key("writeConcern"), coll.write_concern()) {
+        cmd.insert("writeConcern", mongodb::bson::to_bson(w).map_err(|e| crate::error::AppError::Query(e.to_string()))?);
+    }
+    let reply = h.client.database(db).run_command(cmd).await?;
+    let failed = reply.get_array("writeErrors").ok().and_then(|a| a.first()).and_then(Bson::as_document).or_else(|| reply.get_document("writeConcernError").ok());
+    match failed {
+        Some(e) => Err(crate::error::AppError::Query(e.get_str("errmsg").unwrap_or("write failed").to_string())),
+        None => Ok(reply),
+    }
+}
+
+fn count_of(reply: &Document, key: &str) -> u64 {
+    match reply.get(key) {
+        Some(Bson::Int32(n)) => *n as u64,
+        Some(Bson::Int64(n)) => *n as u64,
+        Some(Bson::Double(n)) => *n as u64,
+        _ => 0,
+    }
+}
+
+/// An update document, or an aggregation pipeline.
+fn req_update(d: &Document) -> Result<UpdateModifications, crate::error::AppError> {
+    let bad = || crate::error::AppError::Query("write op 'update' must be a document or a pipeline of documents".into());
+    match d.get("update") {
+        Some(Bson::Document(u)) => Ok(UpdateModifications::Document(u.clone())),
+        Some(Bson::Array(stages)) => stages
+            .iter()
+            .map(|s| s.as_document().cloned().ok_or_else(bad))
+            .collect::<Result<Vec<_>, _>>()
+            .map(UpdateModifications::Pipeline),
+        _ => Err(bad()),
+    }
 }
 
 fn req_doc(d: &Document, k: &str) -> Result<Document, crate::error::AppError> {
     d.get_document(k).cloned()
         .map_err(|_| crate::error::AppError::Query(format!("write op missing '{k}' document")))
-}
-
-fn opt_array_filters(d: &Document) -> Option<Vec<Document>> {
-    d.get_array("arrayFilters").ok().map(|arr| {
-        arr.iter().filter_map(|b| b.as_document().cloned()).collect()
-    })
 }
 
 /// Parse the `__write` payload JSON into (ordered, ops).
@@ -90,7 +144,7 @@ pub(crate) fn parse_write_ops(ops_json: &str) -> Result<(bool, Vec<WriteOp>), cr
             .get_str("op")
             .map_err(|_| crate::error::AppError::Query("write op missing 'op'".into()))?;
         let op = match kind {
-            "insertOne" => WriteOp::InsertOne(req_doc(d, "document")?),
+            "insertOne" => WriteOp::InsertOne(req_doc(d, "document")?, options(d)?),
             "insertMany" => {
                 let arr = d.get_array("documents").map_err(|_| {
                     crate::error::AppError::Query("insertMany 'documents' must be an array".into())
@@ -105,27 +159,16 @@ pub(crate) fn parse_write_ops(ops_json: &str) -> Result<(bool, Vec<WriteOp>), cr
                             ))
                     })
                     .collect();
-                WriteOp::InsertMany(docs?)
+                let mut opts: InsertManyOptions = options(d)?;
+                opts.write_concern = options::<InsertOneOptions>(d)?.write_concern; // not deserialized by the driver
+                opts.ordered = Some(ordered);
+                WriteOp::InsertMany(docs?, opts)
             }
-            "updateOne" => WriteOp::UpdateOne {
-                filter: req_doc(d, "filter")?,
-                update: req_doc(d, "update")?,
-                upsert: opt_bool(d, "upsert"),
-                array_filters: opt_array_filters(d),
-            },
-            "updateMany" => WriteOp::UpdateMany {
-                filter: req_doc(d, "filter")?,
-                update: req_doc(d, "update")?,
-                upsert: opt_bool(d, "upsert"),
-                array_filters: opt_array_filters(d),
-            },
-            "replaceOne" => WriteOp::ReplaceOne {
-                filter: req_doc(d, "filter")?,
-                replacement: req_doc(d, "replacement")?,
-                upsert: opt_bool(d, "upsert"),
-            },
-            "deleteOne" => WriteOp::DeleteOne(req_doc(d, "filter")?),
-            "deleteMany" => WriteOp::DeleteMany(req_doc(d, "filter")?),
+            "updateOne" => WriteOp::UpdateOne { filter: req_doc(d, "filter")?, update: req_update(d)?, options: options(d)? },
+            "updateMany" => WriteOp::UpdateMany { filter: req_doc(d, "filter")?, update: req_update(d)?, options: raw_options::<UpdateOptions>(d)? },
+            "replaceOne" => WriteOp::ReplaceOne { filter: req_doc(d, "filter")?, replacement: req_doc(d, "replacement")?, options: options(d)? },
+            "deleteOne" => WriteOp::DeleteOne(req_doc(d, "filter")?, options(d)?),
+            "deleteMany" => WriteOp::DeleteMany(req_doc(d, "filter")?, raw_options::<DeleteOptions>(d)?),
             other => {
                 return Err(crate::error::AppError::Query(format!("unknown write op '{other}'")))
             }
@@ -143,9 +186,8 @@ pub(super) fn bind_write(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
         ctx.clone(),
         move |ctx: Ctx<'_>, db: String, coll: String, ops_json: String| -> JsResult<String> {
             let h = h.clone();
-            run_blocking(h.clone(), &ctx, async move {
+            run_to_end(h.clone(), &ctx, async move {
                 use crate::bson_json::bson_to_canonical_string;
-                use mongodb::options::{ReplaceOptions, UpdateOptions};
 
                 ensure_writable(h.read_only)?;
                 let (ordered, ops) = parse_write_ops(&ops_json)?;
@@ -157,16 +199,16 @@ pub(super) fn bind_write(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
                 let ns = format!("{db}.{coll}");
                 for op in ops {
                     let (op_name, op_filter) = op.audit_info();
-                    let step: Result<Option<u64>, crate::error::AppError> = async {
+                    let step: Result<Option<u64>, crate::error::AppError> = h.interruptible_write(async {
                         let count = match op {
-                            WriteOp::InsertOne(doc) => {
-                                let r = c.insert_one(doc).await?;
+                            WriteOp::InsertOne(doc, options) => {
+                                let r = c.insert_one(doc).with_options(options).await?;
                                 acc.inserted_count += 1;
                                 acc.inserted_ids.push(bson_to_canonical_string(&r.inserted_id)?);
                                 1
                             }
-                            WriteOp::InsertMany(docs) => {
-                                let r = c.insert_many(docs).await?;
+                            WriteOp::InsertMany(docs, options) => {
+                                let r = c.insert_many(docs).with_options(options).await?;
                                 acc.inserted_count += r.inserted_ids.len() as u64;
                                 let mut entries: Vec<_> = r.inserted_ids.iter().collect();
                                 entries.sort_by_key(|(k, _)| **k);
@@ -175,10 +217,8 @@ pub(super) fn bind_write(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
                                 }
                                 r.inserted_ids.len() as u64
                             }
-                            WriteOp::UpdateOne { filter, update, upsert, array_filters } => {
-                                let mut o = UpdateOptions::builder().upsert(upsert).build();
-                                o.array_filters = array_filters;
-                                let r = c.update_one(filter, update).with_options(o).await?;
+                            WriteOp::UpdateOne { filter, update, options } => {
+                                let r = c.update_one(filter, update).with_options(options).await?;
                                 acc.matched_count += r.matched_count;
                                 acc.modified_count += r.modified_count;
                                 if let Some(id) = r.upserted_id {
@@ -187,10 +227,26 @@ pub(super) fn bind_write(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
                                 }
                                 r.modified_count
                             }
-                            WriteOp::UpdateMany { filter, update, upsert, array_filters } => {
-                                let mut o = UpdateOptions::builder().upsert(upsert).build();
-                                o.array_filters = array_filters;
-                                let r = c.update_many(filter, update).with_options(o).await?;
+                            WriteOp::UpdateMany { filter, update, options } => {
+                                let update = match update {
+                                    UpdateModifications::Pipeline(p) => Bson::from(p),
+                                    UpdateModifications::Document(d) => Bson::from(d),
+                                    _ => return Err(crate::error::AppError::Query("unknown update kind".into())),
+                                };
+                                let entry = doc! { "q": filter, "u": update, "multi": true };
+                                let r = run_many(&h, &db, &c, many_command("update", &coll, "updates", entry, options, h.remaining_ms())).await?;
+                                let upserted: Vec<&Bson> = r.get_array("upserted").into_iter().flatten().filter_map(|u| u.as_document()?.get("_id")).collect();
+                                let modified = count_of(&r, "nModified");
+                                acc.matched_count += count_of(&r, "n") - upserted.len() as u64;
+                                acc.modified_count += modified;
+                                for id in upserted {
+                                    acc.upserted_count += 1;
+                                    acc.upserted_ids.push(bson_to_canonical_string(id)?);
+                                }
+                                modified
+                            }
+                            WriteOp::ReplaceOne { filter, replacement, options } => {
+                                let r = c.replace_one(filter, replacement).with_options(options).await?;
                                 acc.matched_count += r.matched_count;
                                 acc.modified_count += r.modified_count;
                                 if let Some(id) = r.upserted_id {
@@ -199,37 +255,28 @@ pub(super) fn bind_write(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
                                 }
                                 r.modified_count
                             }
-                            WriteOp::ReplaceOne { filter, replacement, upsert } => {
-                                let o = ReplaceOptions::builder().upsert(upsert).build();
-                                let r = c.replace_one(filter, replacement).with_options(o).await?;
-                                acc.matched_count += r.matched_count;
-                                acc.modified_count += r.modified_count;
-                                if let Some(id) = r.upserted_id {
-                                    acc.upserted_count += 1;
-                                    acc.upserted_ids.push(bson_to_canonical_string(&id)?);
-                                }
-                                r.modified_count
-                            }
-                            WriteOp::DeleteOne(filter) => {
-                                let r = c.delete_one(filter).await?;
+                            WriteOp::DeleteOne(filter, options) => {
+                                let r = c.delete_one(filter).with_options(options).await?;
                                 acc.deleted_count += r.deleted_count;
                                 r.deleted_count
                             }
-                            WriteOp::DeleteMany(filter) => {
-                                let r = c.delete_many(filter).await?;
-                                acc.deleted_count += r.deleted_count;
-                                r.deleted_count
+                            WriteOp::DeleteMany(filter, options) => {
+                                let entry = doc! { "q": filter, "limit": 0 };
+                                let r = run_many(&h, &db, &c, many_command("delete", &coll, "deletes", entry, options, h.remaining_ms())).await?;
+                                acc.deleted_count += count_of(&r, "n");
+                                count_of(&r, "n")
                             }
                         };
                         Ok(Some(count))
-                    }
+                    })
                     .await;
                     // One audit line per write op, success or failure.
                     audit_write(&h, op_name, &ns, op_filter.as_ref(), &step.as_ref().map(|c| *c));
                     let step = step.map(|_| ());
 
                     if let Err(e) = step {
-                        if ordered {
+                        // Stop and the timeout end the batch even when it is unordered.
+                        if ordered || h.interrupted() {
                             return Err(e);
                         }
                         // NOTE: on a mid-op driver failure, counts/ids for the partially-applied op are lost to the error path — acceptable for v1.
@@ -259,6 +306,7 @@ globalThis.__lastWriteOps = null;
 globalThis.__write = function(db, coll, ops){ __lastWriteOps = ops; return JSON.stringify({acknowledged:true,insertedCount:{$numberLong:"1"},matchedCount:{$numberLong:"0"},modifiedCount:{$numberLong:"0"},upsertedCount:{$numberLong:"0"},deletedCount:{$numberLong:"0"},insertedIds:[],upsertedIds:[]}); };
 globalThis.__lastCmd = null;
 globalThis.__runCommand = function(db, cmd){ __lastCmd = cmd; return JSON.stringify({ok:1, value:null}); };
+globalThis.__cursorCommand = function(db, cmd){ __lastCmd = cmd; return JSON.stringify({handle:1, rows:[], exhausted:true}); };
 globalThis.__print = function(){};
 globalThis.__DBNAME = "testdb";
 globalThis.__find = function(){ throw new Error("no read in write test"); };
@@ -377,12 +425,46 @@ mod write_ops_tests {
             parse_write_ops(r#"{"ops":[{"op":"deleteOne","filter":{"a":1}}]}"#).unwrap();
         assert!(ordered);
         assert_eq!(ops.len(), 1);
-        assert!(matches!(ops[0], WriteOp::DeleteOne(_)));
+        assert!(matches!(ops[0], WriteOp::DeleteOne(..)));
         // Explicit ordered:false honored.
         let (ordered, _) =
             parse_write_ops(r#"{"ordered":false,"ops":[{"op":"insertOne","document":{}}]}"#)
                 .unwrap();
         assert!(!ordered);
+    }
+
+    #[test]
+    fn write_options_and_update_pipelines_reach_the_driver() {
+        let (_, ops) = parse_write_ops(
+            r#"{"ops":[{"op":"updateOne","filter":{},"update":[{"$set":{"a":1}}],"options":{"upsert":true,"arrayFilters":[{"x":1}],"collation":{"locale":"en","strength":2},"hint":"a_1"}},
+                {"op":"deleteMany","filter":{"a":1},"options":{"collation":{"locale":"en"}}}]}"#,
+        )
+        .unwrap();
+        let WriteOp::UpdateOne { update, options, .. } = &ops[0] else { panic!("expected updateOne") };
+        assert!(matches!(update, UpdateModifications::Pipeline(p) if p.len() == 1));
+        assert_eq!(options.upsert, Some(true));
+        assert_eq!(options.array_filters.as_ref().map(Vec::len), Some(1));
+        assert!(options.collation.is_some() && options.hint.is_some());
+        let WriteOp::DeleteMany(_, options) = &ops[1] else { panic!("expected deleteMany") };
+        assert!(options.contains_key("collation"));
+        assert!(parse_write_ops(r#"{"ops":[{"op":"deleteMany","filter":{},"options":{"collation":5}}]}"#).is_err());
+    }
+
+    #[test]
+    fn a_write_of_many_documents_carries_a_time_limit() {
+        let options = doc! { "upsert": true, "comment": "x", "writeConcern": { "w": 1 }, "hint": "a_1" };
+        let cmd = many_command("update", "c", "updates", doc! { "q": {}, "u": { "$inc": { "n": 1 } }, "multi": true }, options, 5000);
+        assert_eq!(
+            cmd,
+            doc! { "update": "c", "updates": [{ "q": {}, "u": { "$inc": { "n": 1 } }, "multi": true, "upsert": true, "hint": "a_1" }], "comment": "x", "writeConcern": { "w": 1 }, "maxTimeMS": 5000i64 }
+        );
+    }
+
+    #[test]
+    fn insert_options_reach_the_driver() {
+        let (_, ops) = parse_write_ops(r#"{"ordered":false,"ops":[{"op":"insertMany","documents":[{"a":1}],"options":{"writeConcern":{"w":3},"bypassDocumentValidation":true}}]}"#).unwrap();
+        let WriteOp::InsertMany(_, o) = &ops[0] else { panic!("expected insertMany") };
+        assert!(o.write_concern.is_some() && o.bypass_document_validation == Some(true) && o.ordered == Some(false));
     }
 
     #[test]

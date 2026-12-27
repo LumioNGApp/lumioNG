@@ -1,5 +1,5 @@
 //! Import a CSV file into one collection: `csv_import_preview` reads a bounded prefix; `csv_import_commit` streams the whole file in batches.
-use crate::services::import_export::{insert_batch, summarize_import, ExportProgress, ImportResult, InsertMode};
+use crate::services::import_export::{insert_batch, ExportProgress, ImportResult, InsertMode, Tally};
 use crate::csv_import::{convert_record, count_csv_rows, open_reader, preview_columns, CsvColumnPreview, CsvDelimiter, CsvRow};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -73,6 +73,7 @@ pub async fn csv_import_commit(
     state: State<'_, AppState>,
 ) -> Result<ImportResult, AppError> {
     state.ensure_writable(&session_id).await?;
+    let cancel = crate::state::run_cancel();
 
     state
         .audited(&session_id, crate::audit::SOURCE_IMPORT, "csv_import", &format!("{db}.{coll}"), None, |r: &ImportResult| Some(r.inserted), async {
@@ -88,11 +89,13 @@ pub async fn csv_import_commit(
         let collection = client.database(&db).collection::<Document>(&coll);
 
         let mut rx = spawn_csv_producer(path, delimiter, infer_opts);
-        let mut inserted: u64 = 0;
-        let mut errors: Vec<String> = Vec::new();
+        let mut tally = Tally::default();
         let mut done: u64 = 0;
 
         while let Some(chunk) = rx.recv().await {
+            if cancel.load(std::sync::atomic::Ordering::Relaxed) {
+                break;
+            }
             let batch_rows = chunk?;
             let batch_len = batch_rows.len();
             let mut docs = Vec::with_capacity(batch_len);
@@ -103,12 +106,12 @@ pub async fn csv_import_commit(
                         docs.push(doc);
                         raw_idx.push(idx);
                     }
-                    CsvRow::ParseError(idx, msg) => errors.push(format!("doc#{idx}: {msg}")),
+                    CsvRow::ParseError(idx, msg) => tally.fail(format!("doc#{idx}: {msg}")),
                 }
             }
             let mut stop = false;
             if !docs.is_empty() {
-                stop = insert_batch(&collection, docs, &raw_idx, insert_mode, &mut inserted, &mut errors).await;
+                stop = insert_batch(&collection, docs, &raw_idx, insert_mode, &mut tally).await;
             }
             done += batch_len as u64;
             let _ = on_progress.send(ExportProgress { done: done.min(total), total: Some(total) });
@@ -117,7 +120,7 @@ pub async fn csv_import_commit(
             }
         }
 
-        Ok(summarize_import(inserted, errors))
+        Ok(tally.into_result())
         })
         .await
 }

@@ -258,12 +258,22 @@ pub fn upsert(
             }
             list
         }
-        None => {
-            let next = list.iter().map(|c| c.id).max().map_or(1, |m| m + 1);
-            list.push(SavedConnection::from_input(next, input));
-            list
-        }
+        None => insert_new(list, input, 1),
     }
+}
+
+/// Appends a new profile with an id of at least `floor` and above every id in the list.
+pub fn insert_new(mut list: Vec<SavedConnection>, input: ConnectionInput, floor: u32) -> Vec<SavedConnection> {
+    let next = list.iter().map(|c| c.id).max().map_or(1, |m| m.saturating_add(1)).max(floor);
+    list.push(SavedConnection::from_input(next, input));
+    list
+}
+
+/// The lowest id a profile created at `now_secs` (Unix time) gets: seconds since 2025. Ids grow with
+/// time, so the id of a deleted profile, still named by open sessions and saved tabs, never comes back.
+pub fn id_floor(now_secs: u64) -> u32 {
+    const EPOCH_2025: u64 = 1_735_689_600;
+    u32::try_from(now_secs.saturating_sub(EPOCH_2025)).unwrap_or(1).clamp(1, u32::MAX / 2)
 }
 
 pub fn remove(list: Vec<SavedConnection>, id: u32) -> Vec<SavedConnection> {
@@ -303,7 +313,11 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), AppError> {
     tmp.push(".tmp");
     let tmp = std::path::PathBuf::from(tmp);
     let written = (|| {
-        let mut f = std::fs::File::create(&tmp)?;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&tmp)?;
         f.write_all(bytes)?;
         f.sync_all()?;
         std::fs::rename(&tmp, path)
@@ -410,6 +424,18 @@ pub(crate) mod tests {
         list.append(&mut second);
         let out = upsert(list, None, input("c", "hc"));
         assert_eq!(out.last().unwrap().id, 5);
+    }
+
+    #[test]
+    fn the_id_of_a_deleted_connection_is_not_reused() {
+        let now = 1_800_000_000;
+        let list = insert_new(vec![], input("a", "ha"), id_floor(now));
+        let first = list[0].id;
+        let list = insert_new(remove(list, first), input("b", "hb"), id_floor(now + 1));
+        assert!(list[0].id > first);
+        let list = insert_new(list, input("c", "hc"), id_floor(now + 1));
+        assert_eq!(list[1].id, list[0].id + 1, "two in the same second");
+        assert_eq!(id_floor(0), 1, "a clock set to the past still works");
     }
 
     #[test]

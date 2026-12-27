@@ -1,9 +1,7 @@
 //! File import/export services: JSON/JSONL/BSON import (`import.rs`), JSON/BSON/CSV/SQL export and
 //! "Show all" (`export.rs`), plus the small file helpers the frontend calls directly.
 
-use crate::core::State;
 use crate::error::AppError;
-use crate::state::{AppState, CancelScope};
 use std::sync::atomic::Ordering;
 
 mod export;
@@ -24,13 +22,58 @@ pub struct ExportProgress {
     pub total: Option<u64>,
 }
 
-/// Shared setup for the `export_*` commands: create the parent directory if needed and open a buffered writer at `path`, truncating any existing file.
-pub(crate) fn create_output_writer(path: &std::path::Path) -> Result<std::io::BufWriter<std::fs::File>, AppError> {
-    if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(AppError::io)?;
+/// An export being written: it goes to a temporary file next to `path` and takes its place in
+/// [`OutputFile::finish`], so a failed or cancelled run leaves an existing file as it was.
+pub(crate) struct OutputFile {
+    w: Option<std::io::BufWriter<std::fs::File>>,
+    part: std::path::PathBuf,
+    path: std::path::PathBuf,
+}
+
+impl OutputFile {
+    /// Creates the parent directory if needed.
+    pub fn create(path: &str) -> Result<Self, AppError> {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let path = std::path::PathBuf::from(path);
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir).map_err(AppError::io)?;
+        }
+        if path.is_dir() {
+            return Err(AppError::Io(format!("{} is a folder", path.display())));
+        }
+        // A link keeps pointing at its file.
+        let path = if path.is_symlink() { path.canonicalize().unwrap_or(path) } else { path };
+        let mut part = path.as_os_str().to_owned();
+        part.push(format!(".{}-{}.part", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+        let part = std::path::PathBuf::from(part);
+        let file = std::fs::File::create(&part).map_err(AppError::io)?;
+        Ok(OutputFile { w: Some(std::io::BufWriter::new(file)), part, path })
     }
-    let file = std::fs::File::create(path).map_err(AppError::io)?;
-    Ok(std::io::BufWriter::new(file))
+
+    pub fn finish(mut self) -> Result<(), AppError> {
+        if let Some(w) = self.w.take() {
+            let file = w.into_inner().map_err(|e| AppError::io(e.into_error()))?;
+            file.sync_all().map_err(AppError::io)?;
+        }
+        std::fs::rename(&self.part, &self.path).map_err(AppError::io)
+    }
+}
+
+impl std::io::Write for OutputFile {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.w.as_mut().map_or(Ok(0), |w| w.write(buf))
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.w.as_mut().map_or(Ok(()), std::io::Write::flush)
+    }
+}
+
+impl Drop for OutputFile {
+    fn drop(&mut self) {
+        self.w = None;
+        // Already renamed after a successful `finish`.
+        let _ = std::fs::remove_file(&self.part);
+    }
 }
 
 #[derive(serde::Serialize)]
@@ -40,11 +83,35 @@ pub struct ImportResult {
     pub errors: Vec<String>,
 }
 
-/// Build an ImportResult from an inserted count and error messages, capping errors at MAX_IMPORT_ERRORS.
-pub(crate) fn summarize_import(inserted: u64, mut errors: Vec<String>) -> ImportResult {
-    let failed = errors.len() as u64;
-    errors.truncate(MAX_IMPORT_ERRORS);
-    ImportResult { inserted, failed, errors }
+/// Running counts of an import; only the first MAX_IMPORT_ERRORS messages are kept.
+#[derive(Default)]
+pub(crate) struct Tally {
+    pub inserted: u64,
+    pub failed: u64,
+    pub errors: Vec<String>,
+}
+
+impl Tally {
+    pub fn fail(&mut self, message: String) {
+        self.fail_many(1, message);
+    }
+
+    /// One message standing for `n` documents (a whole batch that failed).
+    pub fn fail_many(&mut self, n: u64, message: String) {
+        self.failed += n;
+        self.note(message);
+    }
+
+    /// A message that is not about a failed document.
+    pub fn note(&mut self, message: String) {
+        if self.errors.len() < MAX_IMPORT_ERRORS {
+            self.errors.push(message);
+        }
+    }
+
+    pub fn into_result(self) -> ImportResult {
+        ImportResult { inserted: self.inserted, failed: self.failed, errors: self.errors }
+    }
 }
 
 /// Shared insert behavior across every import path; default is `SkipDuplicates`.
@@ -62,26 +129,11 @@ pub enum InsertMode {
     StopOnFirstError,
 }
 
-/// Writes `bytes` to `path`, creating its parent directories first.
-fn write_creating_dirs(path: &str, bytes: &[u8]) -> Result<(), AppError> {
-    let p = std::path::Path::new(path);
-    if let Some(dir) = p.parent() {
-        std::fs::create_dir_all(dir).map_err(AppError::io)?;
-    }
-    std::fs::write(p, bytes).map_err(AppError::io)
-}
-
 pub fn write_text_file(path: String, contents: String) -> Result<(), AppError> {
-    write_creating_dirs(&path, contents.as_bytes())
-}
-
-/// Writes base64-encoded bytes to a user-chosen path (e.g. the relationship diagram's PNG export).
-pub fn write_base64_file(path: String, data: String) -> Result<(), AppError> {
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
-    let bytes = STANDARD
-        .decode(data.as_bytes())
-        .map_err(|e| AppError::Io(format!("invalid base64: {e}")))?;
-    write_creating_dirs(&path, &bytes)
+    use std::io::Write;
+    let mut w = OutputFile::create(&path)?;
+    w.write_all(contents.as_bytes()).map_err(AppError::io)?;
+    w.finish()
 }
 
 /// Reads a file's byte length without loading its content — backs the frontend's large-file
@@ -121,26 +173,5 @@ pub(crate) fn check_cancelled(cancel: &std::sync::atomic::AtomicBool) -> Result<
     if cancel.load(Ordering::Relaxed) {
         return Err(AppError::Query("Export cancelled".into()));
     }
-    Ok(())
-}
-
-/// Runs `fut`; on error, best-effort deletes the (already-created) partial output file at `path`
-/// before propagating, so a mid-export I/O failure or cancellation doesn't leave a truncated file.
-pub(crate) async fn cleanup_on_err<T>(
-    path: &std::path::Path,
-    fut: impl std::future::Future<Output = Result<T, AppError>>,
-) -> Result<T, AppError> {
-    match fut.await {
-        Ok(v) => Ok(v),
-        Err(e) => {
-            let _ = std::fs::remove_file(path);
-            Err(e)
-        }
-    }
-}
-
-/// Cancels the session's in-flight background job (export, Show ALL fetch, GridFS download).
-pub async fn cancel_export(session_id: String, state: State<'_, AppState>) -> Result<(), AppError> {
-    state.request_cancel(&session_id, CancelScope::Job).await;
     Ok(())
 }

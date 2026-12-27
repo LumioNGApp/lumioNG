@@ -61,7 +61,11 @@ impl<R: BufRead> ArrayElementReader<R> {
             Some(b']') => {
                 read_byte(&mut self.reader)?;
                 self.done = true;
-                Ok(None)
+                skip_ws(&mut self.reader)?;
+                match peek_byte(&mut self.reader)? {
+                    None => Ok(None),
+                    Some(_) => Err("unexpected data after the closing ']' of the array".to_string()),
+                }
             }
             None => Err("unexpected EOF, expected ']' or an array element".to_string()),
             Some(_) => {
@@ -101,7 +105,7 @@ impl<R: BufRead> ArrayElementReader<R> {
             };
             if !in_string && depth == 0 && (b == b',' || b == b']') {
                 // Only strips interstitial JSON whitespace between a value and its `,`/`]`, never string-internal content.
-                let text = String::from_utf8_lossy(&out).into_owned();
+                let text = String::from_utf8(out).map_err(|_| "the file is not valid UTF-8 text".to_string())?;
                 return Ok(text.trim_end().to_string());
             }
             read_byte(&mut self.reader)?;
@@ -183,6 +187,14 @@ mod tests {
     #[test]
     fn truncated_array_missing_the_closing_bracket_errors() {
         assert!(elements(r#"[{"a":1}"#).is_err());
+    }
+
+    #[test]
+    fn data_after_the_array_and_invalid_utf8_are_errors() {
+        assert!(elements("[1] \n").is_ok());
+        assert!(elements("[1][2]").is_err());
+        let mut r = ArrayElementReader::new(Cursor::new(b"[\"\xff\"]" as &[u8])).unwrap();
+        assert!(r.next_element().unwrap_err().contains("UTF-8"));
     }
 
     #[test]

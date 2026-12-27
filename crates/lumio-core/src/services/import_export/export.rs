@@ -1,16 +1,15 @@
 use super::super::query::build_find_options;
-use super::{check_cancelled, cleanup_on_err, create_output_writer, ExportProgress, PROGRESS_BATCH};
-use crate::bson_json::{doc_to_canonical_string, doc_to_raw, RawDoc};
+use super::{check_cancelled, ExportProgress, OutputFile, PROGRESS_BATCH};
+use crate::bson_json::doc_to_canonical_string;
 use crate::core::{Channel, State};
 use crate::error::AppError;
-use crate::state::{AppState, CancelScope};
+use crate::state::AppState;
 use futures::stream::TryStreamExt;
 use mongodb::bson::{doc, Bson, Document};
 use mongodb::Cursor;
 use std::io::Write;
 
-/// Hard ceilings on `export_query_progress` ("Show all"); the UI's confirm dialog is only advisory.
-/// The collection tab's Show all (`query::query_all`) uses them too; the Query tab's paging does not.
+/// Hard ceilings on a collection tab's "Show all" (`query::query_all`); the UI's confirm dialog is only advisory.
 pub(crate) const MAX_SHOW_ALL_DOCS: u64 = 200_000;
 pub(crate) const MAX_SHOW_ALL_BYTES: usize = 256 * 1024 * 1024;
 
@@ -139,7 +138,10 @@ async fn open_cursor(state: State<'_, AppState>, session_id: &str, db: &str, col
         return Ok((cursor?, total));
     }
     let (filter_doc, sort_doc, proj_doc) = build_find_options(src.filter.as_deref(), src.sort.as_deref(), src.projection.as_deref())?;
-    let mut q = collection.find(filter_doc.clone()).sort(sort_doc);
+    let mut q = collection.find(filter_doc.clone());
+    if let Some(s) = sort_doc {
+        q = q.sort(s);
+    }
     if src.skip > 0 {
         q = q.skip(src.skip);
     }
@@ -221,27 +223,21 @@ pub async fn export_json_progress(
     on_progress: Channel<ExportProgress>,
     state: State<'_, AppState>,
 ) -> Result<u64, AppError> {
-    let cancel = state.begin_cancel(&session_id, CancelScope::Job).await;
+    let cancel = crate::state::run_cancel();
     let (mut cursor, total) = open_export_cursor(state, &session_id, &db, &coll, &source).await?;
 
-    let p = std::path::Path::new(&path);
-    let mut w = create_output_writer(p)?;
-
-    let count = cleanup_on_err(p, async {
-        let mut count: u64 = 0;
-        while let Some(d) = next_doc(&mut cursor, &cancel, &source).await? {
-            let s = doc_to_canonical_string(d)?;
-            write_json_array_element(&mut w, &s, count == 0).map_err(AppError::io)?;
-            count += 1;
-            if count.is_multiple_of(PROGRESS_BATCH) {
-                let _ = on_progress.send(ExportProgress { done: count, total });
-            }
+    let mut w = OutputFile::create(&path)?;
+    let mut count: u64 = 0;
+    while let Some(d) = next_doc(&mut cursor, &cancel, &source).await? {
+        let s = doc_to_canonical_string(d)?;
+        write_json_array_element(&mut w, &s, count == 0).map_err(AppError::io)?;
+        count += 1;
+        if count.is_multiple_of(PROGRESS_BATCH) {
+            let _ = on_progress.send(ExportProgress { done: count, total });
         }
-        finish_json_array(&mut w, count > 0).map_err(AppError::io)?;
-        w.flush().map_err(AppError::io)?;
-        Ok(count)
-    })
-    .await?;
+    }
+    finish_json_array(&mut w, count > 0).map_err(AppError::io)?;
+    w.finish()?;
 
     let _ = on_progress.send(ExportProgress { done: count, total });
     Ok(count)
@@ -255,26 +251,20 @@ pub async fn export_bson_progress(
     on_progress: Channel<ExportProgress>,
     state: State<'_, AppState>,
 ) -> Result<u64, AppError> {
-    let cancel = state.begin_cancel(&session_id, CancelScope::Job).await;
+    let cancel = crate::state::run_cancel();
     let (mut cursor, total) = open_export_cursor(state, &session_id, &db, &coll, &source).await?;
 
-    let p = std::path::Path::new(&path);
-    let mut w = create_output_writer(p)?;
-
-    let count = cleanup_on_err(p, async {
-        let mut count: u64 = 0;
-        while let Some(d) = next_doc(&mut cursor, &cancel, &source).await? {
-            let bytes = mongodb::bson::to_vec(&d).map_err(|e| AppError::Parse(e.to_string()))?;
-            w.write_all(&bytes).map_err(AppError::io)?;
-            count += 1;
-            if count.is_multiple_of(PROGRESS_BATCH) {
-                let _ = on_progress.send(ExportProgress { done: count, total });
-            }
+    let mut w = OutputFile::create(&path)?;
+    let mut count: u64 = 0;
+    while let Some(d) = next_doc(&mut cursor, &cancel, &source).await? {
+        let bytes = mongodb::bson::to_vec(&d).map_err(|e| AppError::Parse(e.to_string()))?;
+        w.write_all(&bytes).map_err(AppError::io)?;
+        count += 1;
+        if count.is_multiple_of(PROGRESS_BATCH) {
+            let _ = on_progress.send(ExportProgress { done: count, total });
         }
-        w.flush().map_err(AppError::io)?;
-        Ok(count)
-    })
-    .await?;
+    }
+    w.finish()?;
 
     let _ = on_progress.send(ExportProgress { done: count, total });
     Ok(count)
@@ -288,7 +278,7 @@ pub async fn export_csv_progress(
     on_progress: Channel<ExportProgress>,
     state: State<'_, AppState>,
 ) -> Result<u64, AppError> {
-    let cancel = state.begin_cancel(&session_id, CancelScope::Job).await;
+    let cancel = crate::state::run_cancel();
     let (mut scan_cursor, total) = open_export_cursor(state.clone(), &session_id, &db, &coll, &source).await?;
     let report_total = total.map(|t| t * 2);
 
@@ -298,25 +288,19 @@ pub async fn export_csv_progress(
 
     let mut write_cursor = open_write_cursor(state, &session_id, &db, &coll, &source).await?;
 
-    let p = std::path::Path::new(&path);
-    let mut w = create_output_writer(p)?;
-
-    let count = cleanup_on_err(p, async {
-        let mut count: u64 = 0;
-        if scanned > 0 {
-            crate::csv_export::write_header(&mut w, &columns).map_err(AppError::io)?;
-            while let Some(d) = next_doc(&mut write_cursor, &cancel, &source).await? {
-                crate::csv_export::write_row(&mut w, &columns, &d).map_err(AppError::io)?;
-                count += 1;
-                if count.is_multiple_of(PROGRESS_BATCH) {
-                    let _ = on_progress.send(ExportProgress { done: scanned + count, total: report_total });
-                }
+    let mut w = OutputFile::create(&path)?;
+    let mut count: u64 = 0;
+    if scanned > 0 {
+        crate::csv_export::write_header(&mut w, &columns).map_err(AppError::io)?;
+        while let Some(d) = next_doc(&mut write_cursor, &cancel, &source).await? {
+            crate::csv_export::write_row(&mut w, &columns, &d).map_err(AppError::io)?;
+            count += 1;
+            if count.is_multiple_of(PROGRESS_BATCH) {
+                let _ = on_progress.send(ExportProgress { done: scanned + count, total: report_total });
             }
         }
-        w.flush().map_err(AppError::io)?;
-        Ok(count)
-    })
-    .await?;
+    }
+    w.finish()?;
 
     let _ = on_progress.send(ExportProgress { done: scanned + count, total: report_total.map(|_| scanned * 2) });
     Ok(count)
@@ -327,10 +311,11 @@ pub async fn export_sql_progress(
     coll: String,
     source: ExportSource,
     path: String,
+    dialect: crate::sql_export::SqlDialect,
     on_progress: Channel<ExportProgress>,
     state: State<'_, AppState>,
 ) -> Result<u64, AppError> {
-    let cancel = state.begin_cancel(&session_id, CancelScope::Job).await;
+    let cancel = crate::state::run_cancel();
     let (mut scan_cursor, total) = open_export_cursor(state.clone(), &session_id, &db, &coll, &source).await?;
     let report_total = total.map(|t| t * 2);
 
@@ -340,66 +325,22 @@ pub async fn export_sql_progress(
 
     let mut write_cursor = open_write_cursor(state, &session_id, &db, &coll, &source).await?;
 
-    let p = std::path::Path::new(&path);
-    let mut w = create_output_writer(p)?;
-
-    let count = cleanup_on_err(p, async {
-        let mut count: u64 = 0;
-        if scanned > 0 {
-            crate::sql_export::write_create_table(&mut w, &coll, &columns, &types)
+    let mut w = OutputFile::create(&path)?;
+    let mut count: u64 = 0;
+    if scanned > 0 {
+        crate::sql_export::write_create_table(&mut w, &coll, &columns, &types, dialect)
+            .map_err(AppError::io)?;
+        while let Some(d) = next_doc(&mut write_cursor, &cancel, &source).await? {
+            crate::sql_export::write_insert(&mut w, &coll, &columns, &d, count == 0, dialect)
                 .map_err(AppError::io)?;
-            while let Some(d) = next_doc(&mut write_cursor, &cancel, &source).await? {
-                crate::sql_export::write_insert(&mut w, &coll, &columns, &d, count == 0)
-                    .map_err(AppError::io)?;
-                count += 1;
-                if count.is_multiple_of(PROGRESS_BATCH) {
-                    let _ = on_progress.send(ExportProgress { done: scanned + count, total: report_total });
-                }
+            count += 1;
+            if count.is_multiple_of(PROGRESS_BATCH) {
+                let _ = on_progress.send(ExportProgress { done: scanned + count, total: report_total });
             }
         }
-        w.flush().map_err(AppError::io)?;
-        Ok(count)
-    })
-    .await?;
+    }
+    w.finish()?;
 
     let _ = on_progress.send(ExportProgress { done: scanned + count, total: report_total.map(|_| scanned * 2) });
     Ok(count)
-}
-pub async fn export_query_progress(
-    session_id: String,
-    db: String,
-    coll: String,
-    filter: Option<String>,
-    sort: Option<String>,
-    projection: Option<String>,
-    on_progress: Channel<ExportProgress>,
-    state: State<'_, AppState>,
-) -> Result<Vec<RawDoc>, AppError> {
-    let cancel = state.begin_cancel(&session_id, CancelScope::Job).await;
-    let source = ExportSource::find(filter, sort, projection);
-    let (mut cursor, total) = open_export_cursor(state, &session_id, &db, &coll, &source).await?;
-    // Fail fast on the counted total; the in-loop guard below still covers a cursor that outgrows it.
-    if let Some(total) = total.filter(|t| *t > MAX_SHOW_ALL_DOCS) {
-        return Err(show_all_cap_error(Some(total)));
-    }
-
-    let mut docs = Vec::new();
-    let mut bytes: usize = 0;
-    while let Some(d) = cursor.try_next().await? {
-        check_cancelled(&cancel)?;
-        if docs.len() as u64 >= MAX_SHOW_ALL_DOCS {
-            return Err(show_all_cap_error(None)); // never truncate silently -- a partial set read as complete is worse
-        }
-        let s = doc_to_raw(d)?;
-        bytes += s.get().len();
-        if bytes > MAX_SHOW_ALL_BYTES {
-            return Err(show_all_byte_cap_error()); // ditto: a handful of oversized docs can blow memory well under the doc-count cap
-        }
-        docs.push(s);
-        if (docs.len() as u64).is_multiple_of(PROGRESS_BATCH) {
-            let _ = on_progress.send(ExportProgress { done: docs.len() as u64, total });
-        }
-    }
-    let _ = on_progress.send(ExportProgress { done: docs.len() as u64, total });
-    Ok(docs)
 }

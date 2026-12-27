@@ -54,6 +54,8 @@ pub trait SyncSink {
     /// `(target _id, replacement)` pairs.
     fn replace(&mut self, docs: Vec<(Bson, Document)>) -> impl std::future::Future<Output = Result<BatchOutcome, AppError>> + Send;
     fn delete(&mut self, ids: Vec<Bson>) -> impl std::future::Future<Output = Result<BatchOutcome, AppError>> + Send;
+    /// Which of `keys` exist on a side (the source, else the target) whatever the filter says.
+    fn present(&mut self, in_source: bool, keys: Vec<Bson>) -> impl std::future::Future<Output = Result<Vec<Bson>, AppError>> + Send;
 }
 
 /// Documents per write batch.
@@ -68,9 +70,14 @@ const MAX_REPORTED_ERRORS: usize = 5;
 struct Pending {
     insert: Vec<Document>,
     replace: Vec<(Bson, Document)>,
+    /// Sent last, and only when every insert and replace went through.
     delete: Vec<Bson>,
     insert_bytes: usize,
     replace_bytes: usize,
+    /// Filtered run: one-sided documents (with their key) the other side may hold outside the filter.
+    unsure_insert: Vec<(Bson, Document)>,
+    unsure_delete: Vec<(Bson, Option<Bson>)>,
+    unsure_bytes: usize,
 }
 
 fn doc_len(d: &Document) -> usize {
@@ -105,30 +112,166 @@ impl SyncCounts {
     }
 }
 
-async fn flush_inserts<K: SyncSink>(p: &mut Pending, sink: &mut K, r: &mut SyncReport) -> Result<(), AppError> {
-    if !p.insert.is_empty() {
-        let out = sink.insert(std::mem::take(&mut p.insert)).await?;
-        r.absorb(|c| &mut c.insert, out);
-        p.insert_bytes = 0;
-    }
-    Ok(())
+/// One run's plan, report and writes.
+struct Run<'a, K> {
+    r: SyncReport,
+    p: Pending,
+    sink: &'a mut K,
+    limits: Option<SyncCounts>,
+    /// Dry run, or a ceiling was passed: only count from here on.
+    halted: bool,
 }
 
-async fn flush_replaces<K: SyncSink>(p: &mut Pending, sink: &mut K, r: &mut SyncReport) -> Result<(), AppError> {
-    if !p.replace.is_empty() {
-        let out = sink.replace(std::mem::take(&mut p.replace)).await?;
-        r.absorb(|c| &mut c.replace, out);
-        p.replace_bytes = 0;
+impl<K: SyncSink> Run<'_, K> {
+    /// Whether the operation just planned may be written.
+    fn admit(&mut self) -> bool {
+        if !self.halted && self.limits.as_ref().is_some_and(|l| over(&self.r.planned, l).total() > 0) {
+            self.halted = true;
+            self.p = Pending::default();
+        }
+        !self.halted
     }
-    Ok(())
+
+    async fn insert(&mut self, doc: Document) -> Result<(), AppError> {
+        self.r.planned.insert += 1;
+        if self.admit() {
+            self.p.insert_bytes += doc_len(&doc);
+            self.p.insert.push(doc);
+            if self.p.insert.len() >= SYNC_BATCH || self.p.insert_bytes >= SYNC_BATCH_BYTES {
+                self.flush_inserts().await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn replace(&mut self, id: Option<Bson>, doc: Document) -> Result<(), AppError> {
+        self.r.planned.replace += 1;
+        if !self.admit() {
+            return Ok(());
+        }
+        let Some(id) = id else {
+            self.r.absorb(|c| &mut c.replace, no_id());
+            return Ok(());
+        };
+        self.p.replace_bytes += doc_len(&doc);
+        self.p.replace.push((id, doc));
+        if self.p.replace.len() >= SYNC_BATCH || self.p.replace_bytes >= SYNC_BATCH_BYTES {
+            self.flush_replaces().await?;
+        }
+        Ok(())
+    }
+
+    fn delete(&mut self, id: Option<Bson>) {
+        self.r.planned.delete += 1;
+        if self.admit() {
+            match id {
+                Some(id) => self.p.delete.push(id),
+                None => self.r.absorb(|c| &mut c.delete, no_id()),
+            }
+        }
+    }
+
+    async fn flush_inserts(&mut self) -> Result<(), AppError> {
+        if !self.p.insert.is_empty() {
+            let out = self.sink.insert(std::mem::take(&mut self.p.insert)).await?;
+            self.r.absorb(|c| &mut c.insert, out);
+            self.p.insert_bytes = 0;
+        }
+        Ok(())
+    }
+
+    async fn flush_replaces(&mut self) -> Result<(), AppError> {
+        if !self.p.replace.is_empty() {
+            let out = self.sink.replace(std::mem::take(&mut self.p.replace)).await?;
+            self.r.absorb(|c| &mut c.replace, out);
+            self.p.replace_bytes = 0;
+        }
+        Ok(())
+    }
+
+    /// Plans the one-sided documents of a filtered run, leaving out those the other side has too:
+    /// they only fail the filter there, so they are neither missing nor extra.
+    async fn settle(&mut self) -> Result<(), AppError> {
+        self.p.unsure_bytes = 0;
+        let docs = std::mem::take(&mut self.p.unsure_insert);
+        if !docs.is_empty() {
+            let there = self.sink.present(false, docs.iter().map(|(k, _)| k.clone()).collect()).await?;
+            for (key, doc) in docs {
+                if !holds(&there, &key) {
+                    self.insert(doc).await?;
+                }
+            }
+        }
+        let ids = std::mem::take(&mut self.p.unsure_delete);
+        if !ids.is_empty() {
+            let there = self.sink.present(true, ids.iter().map(|(k, _)| k.clone()).collect()).await?;
+            for (key, id) in ids {
+                if !holds(&there, &key) {
+                    self.delete(id);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The writes still waiting; deletes last. A document that could not be written may have its only
+    /// other copy among the ones to delete, so nothing is deleted after a failure.
+    async fn finish(&mut self, mut go_on: impl FnMut(u64) -> bool) -> Result<(), AppError> {
+        self.settle().await?;
+        if self.halted {
+            return Ok(());
+        }
+        self.flush_inserts().await?;
+        self.flush_replaces().await?;
+        let ids = std::mem::take(&mut self.p.delete);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        if self.r.failed > 0 {
+            self.r.errors.truncate(MAX_REPORTED_ERRORS - 1);
+            self.r.errors.insert(0, format!("{} deletes were not run because other writes failed. Fix those first, or sync again with only \"delete\" on.", ids.len()));
+            return Ok(());
+        }
+        for chunk in ids.chunks(SYNC_BATCH) {
+            if !go_on(self.r.written()) {
+                self.r.cancelled = true;
+                return Ok(());
+            }
+            let out = self.sink.delete(chunk.to_vec()).await?;
+            self.r.absorb(|c| &mut c.delete, out);
+        }
+        Ok(())
+    }
 }
 
-async fn flush_deletes<K: SyncSink>(p: &mut Pending, sink: &mut K, r: &mut SyncReport) -> Result<(), AppError> {
-    if !p.delete.is_empty() {
-        let out = sink.delete(std::mem::take(&mut p.delete)).await?;
-        r.absorb(|c| &mut c.delete, out);
+fn no_id() -> BatchOutcome {
+    BatchOutcome { applied: 0, failed: 1, errors: vec!["destination document has no _id".into()] }
+}
+
+fn holds(keys: &[Bson], key: &Bson) -> bool {
+    keys.iter().any(|k| cmp_key(k, key) == Some(Ordering::Equal))
+}
+
+/// Gives `doc` the target's own value (or absence) of an ignored `path`.
+fn keep_target_value(doc: &mut Document, target: &Document, path: &[&str]) {
+    match path {
+        [] => {}
+        [name] => match target.get(*name) {
+            Some(v) => {
+                doc.insert(*name, v.clone());
+            }
+            None => {
+                doc.remove(*name);
+            }
+        },
+        [head, rest @ ..] => {
+            let empty = Document::new();
+            let below = target.get(*head).and_then(Bson::as_document);
+            if let Some(Bson::Document(d)) = doc.get_mut(*head) {
+                keep_target_value(d, below.unwrap_or(&empty), rest);
+            }
+        }
     }
-    Ok(())
 }
 
 /// The target document's `_id`, which every replace and delete is addressed by.
@@ -154,12 +297,15 @@ fn over(planned: &SyncCounts, limits: &SyncCounts) -> SyncCounts {
 /// would be passed, nothing more is written (unsent batches are dropped), the rest of the join is
 /// only counted, and the run fails with the extra operations by kind and what was already written.
 ///
+/// `filtered`: the cursors carry a filter, so a one-sided document is first looked up on the other side
+/// ([`SyncSink::present`], dry run included). Replaced documents keep the target's ignored fields.
+///
 /// `tick(read, written)` runs after every step; returning `false` stops (report `cancelled`), leaving
 /// batches already sent in place and dropping the unsent remainder.
 pub async fn run_sync<S, D, K>(
     mut join: MergeJoin<S, D>,
     flags: SyncFlags,
-    key_is_id: bool,
+    filtered: bool,
     dry_run: bool,
     limits: Option<SyncCounts>,
     sink: &mut K,
@@ -170,97 +316,64 @@ where
     D: Stream<Item = Result<Document, AppError>> + Unpin,
     K: SyncSink,
 {
-    let mut r = SyncReport { dry_run, ..Default::default() };
-    let mut p = Pending::default();
-    // Set once a ceiling is passed: from then on the join is only counted.
-    let mut halted = dry_run;
+    let key_is_id = join.key == "_id";
+    let ignored: Vec<String> = join.ignore.iter().filter(|f| *f != "_id").cloned().collect();
+    // A dry run only counts.
+    let mut run = Run { r: SyncReport { dry_run, ..Default::default() }, p: Pending::default(), sink, limits, halted: dry_run };
     let res: Result<(), AppError> = async {
         loop {
             let (a, b) = join.read();
-            if !tick(a + b, r.written()) {
-                r.cancelled = true;
+            if !tick(a + b, run.r.written()) {
+                run.r.cancelled = true;
                 return Ok(());
             }
             let Some(item) = join.next().await? else { break };
-            count(&mut r.summary, item.kind);
-            let wanted = match item.kind {
-                DiffKind::OnlySrc => flags.insert_missing,
-                DiffKind::Different => flags.replace_different,
-                DiffKind::OnlyDst => flags.delete_extra,
-                DiffKind::Same => false,
-            };
-            if !wanted {
-                continue;
-            }
-            if item.kind == DiffKind::Different && key_is_id {
-                let ty = |d: &Option<Document>| d.as_ref().and_then(|d| d.get("_id")).map(|v| v.element_type());
-                if ty(&item.src) != ty(&item.dst) {
-                    r.type_conflicts += 1;
-                    let key = crate::bson_json::bson_to_canonical_string(&item.key).unwrap_or_default();
-                    r.note(format!("_id {key}: type change — cannot replace in place (skipped)"));
-                    continue;
-                }
-            }
-            match item.kind {
-                DiffKind::OnlySrc => r.planned.insert += 1,
-                DiffKind::Different => r.planned.replace += 1,
-                _ => r.planned.delete += 1,
-            }
-            if !halted {
-                if let Some(l) = &limits {
-                    if over(&r.planned, l).total() > 0 {
-                        halted = true;
-                        p = Pending::default();
+            count(&mut run.r.summary, item.kind);
+            match (item.kind, item.src, item.dst) {
+                (DiffKind::OnlySrc, Some(doc), _) if flags.insert_missing => {
+                    if filtered {
+                        run.p.unsure_bytes += doc_len(&doc);
+                        run.p.unsure_insert.push((item.key, doc));
+                    } else {
+                        run.insert(doc).await?;
                     }
                 }
-            }
-            if halted {
-                continue;
-            }
-            match item.kind {
-                DiffKind::OnlySrc => {
-                    let Some(doc) = item.src else { continue };
-                    p.insert_bytes += doc_len(&doc);
-                    p.insert.push(doc);
-                    if p.insert.len() >= SYNC_BATCH || p.insert_bytes >= SYNC_BATCH_BYTES {
-                        flush_inserts(&mut p, sink, &mut r).await?;
+                (DiffKind::OnlyDst, _, dst) if flags.delete_extra => {
+                    let id = target_id(dst.as_ref());
+                    if filtered {
+                        run.p.unsure_delete.push((item.key, id));
+                    } else {
+                        run.delete(id);
                     }
                 }
-                DiffKind::Different => {
-                    let (Some(id), Some(mut doc)) = (target_id(item.dst.as_ref()), item.src) else {
-                        r.absorb(|c| &mut c.replace, BatchOutcome { applied: 0, failed: 1, errors: vec!["destination document has no _id".into()] });
+                (DiffKind::Different, Some(mut doc), Some(dst)) if flags.replace_different => {
+                    let ty = |d: &Document| d.get("_id").map(|v| v.element_type());
+                    if key_is_id && ty(&doc) != ty(&dst) {
+                        run.r.type_conflicts += 1;
+                        let key = crate::bson_json::bson_to_canonical_string(&item.key).unwrap_or_default();
+                        run.r.note(format!("_id {key}: type change — cannot replace in place (skipped)"));
                         continue;
-                    };
+                    }
                     // Matched by another key: the target keeps its own _id.
                     if !key_is_id {
                         doc.remove("_id");
                     }
-                    p.replace_bytes += doc_len(&doc);
-                    p.replace.push((id, doc));
-                    if p.replace.len() >= SYNC_BATCH || p.replace_bytes >= SYNC_BATCH_BYTES {
-                        flush_replaces(&mut p, sink, &mut r).await?;
+                    for path in &ignored {
+                        keep_target_value(&mut doc, &dst, &path.split('.').collect::<Vec<_>>());
                     }
+                    run.replace(target_id(Some(&dst)), doc).await?;
                 }
-                _ => {
-                    let Some(id) = target_id(item.dst.as_ref()) else {
-                        r.absorb(|c| &mut c.delete, BatchOutcome { applied: 0, failed: 1, errors: vec!["destination document has no _id".into()] });
-                        continue;
-                    };
-                    p.delete.push(id);
-                    if p.delete.len() >= SYNC_BATCH {
-                        flush_deletes(&mut p, sink, &mut r).await?;
-                    }
-                }
+                _ => {}
+            }
+            if run.p.unsure_insert.len() >= SYNC_BATCH || run.p.unsure_delete.len() >= SYNC_BATCH || run.p.unsure_bytes >= SYNC_BATCH_BYTES {
+                run.settle().await?;
             }
         }
-        if !halted {
-            flush_inserts(&mut p, sink, &mut r).await?;
-            flush_replaces(&mut p, sink, &mut r).await?;
-            flush_deletes(&mut p, sink, &mut r).await?;
-        }
-        Ok(())
+        let (a, b) = join.read();
+        run.finish(|written| tick(a + b, written)).await
     }
     .await;
+    let Run { mut r, limits, .. } = run;
     let written = || {
         format!("Already written: {} inserted, {} replaced, {} deleted.", r.applied.insert, r.applied.replace, r.applied.delete)
     };

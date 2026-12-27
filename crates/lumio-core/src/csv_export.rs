@@ -48,14 +48,12 @@ impl ColumnAccumulator {
     }
 }
 
-/// Reads a value at a dot-path, recursing into nested documents only (CSV column paths are always object-key chains, never array indices).
+/// Reads a value at a column path, through nested documents only (never array indices). A field name
+/// may itself contain a dot, so every split of the path is tried.
 fn get_leaf<'a>(doc: &'a Document, path: &str) -> Option<&'a Bson> {
-    let mut segments = path.split('.');
-    let mut cur = doc.get(segments.next()?)?;
-    for seg in segments {
-        cur = cur.as_document()?.get(seg)?;
-    }
-    Some(cur)
+    path.match_indices('.')
+        .find_map(|(i, _)| get_leaf(doc.get(&path[..i])?.as_document()?, &path[i + 1..]))
+        .or_else(|| doc.get(path))
 }
 
 /// Escapes one CSV field: wraps in quotes and doubles inner quotes when it contains `,`, `"`,
@@ -178,6 +176,12 @@ mod tests {
         write_header(&mut buf, &columns).unwrap();
         write_row(&mut buf, &columns, &doc).unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "_id,p.city\na,Hanoi");
+    }
+
+    #[test]
+    fn a_field_name_with_a_dot_keeps_its_value() {
+        let doc = doc! { "a.b": "x", "c": { "d.e": "y", "f": "z" } };
+        assert_eq!(["a.b", "c.d.e", "c.f", "c.x"].map(|p| get_leaf(&doc, p).and_then(Bson::as_str)), [Some("x"), Some("y"), Some("z"), None]);
     }
 
     #[test]

@@ -17,8 +17,8 @@ pub fn load_query_library(app: AppHandle) -> Result<Vec<QueryNode>, AppError> {
     query_library::load(&dir)
 }
 
-/// The frontend always sends the full list; Rust splits it into `manifest.json` + one `<id>.json`
-/// per query node (see query_library::save) instead of one big file overwritten wholesale.
-pub fn save_query_library(app: AppHandle, nodes: Vec<QueryNode>) -> Result<(), AppError> {
-    query_library::save(&library_dir(&app)?, &nodes)
+/// Saves the full list `nodes`, edited from `base` (the list as last loaded or saved); returns the list
+/// stored, which also holds what another window saved meanwhile.
+pub fn save_query_library(app: AppHandle, base: Vec<QueryNode>, nodes: Vec<QueryNode>) -> Result<Vec<QueryNode>, AppError> {
+    query_library::save_merged(&library_dir(&app)?, &base, &nodes)
 }

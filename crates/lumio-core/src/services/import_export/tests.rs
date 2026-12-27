@@ -1,6 +1,7 @@
 use super::export::{finish_json_array, write_json_array_element};
 use super::*;
 use crate::error::AppError;
+use crate::state::AppState;
 
 use mongodb::bson::doc;
 use mongodb::error::IndexedWriteError;
@@ -38,22 +39,20 @@ fn apply_unordered_write_errors_remaps_batch_index_to_the_original_raw_index() {
     // earlier one failing, so "inserted" = batch_len - error_count holds.
     let we = vec![write_error(1, "E11000 duplicate key")];
     let raw_idx = vec![10, 11, 12]; // this batch's 3 docs came from file rows 10, 11, 12
-    let mut inserted = 0u64;
-    let mut errors = Vec::new();
-    apply_unordered_write_errors(&we, &raw_idx, 3, &mut inserted, &mut errors);
-    assert_eq!(inserted, 2);
-    assert_eq!(errors, vec!["doc#11: E11000 duplicate key".to_string()]);
+    let mut t = Tally::default();
+    apply_unordered_write_errors(&we, &raw_idx, 3, &mut t);
+    assert_eq!(t.inserted, 2);
+    assert_eq!(t.errors, vec!["doc#11: E11000 duplicate key".to_string()]);
 }
 
 #[test]
 fn apply_unordered_write_errors_handles_multiple_failures_in_one_batch() {
     let we = vec![write_error(0, "dup a"), write_error(2, "dup c")];
     let raw_idx = vec![5, 6, 7];
-    let mut inserted = 0u64;
-    let mut errors = Vec::new();
-    apply_unordered_write_errors(&we, &raw_idx, 3, &mut inserted, &mut errors);
-    assert_eq!(inserted, 1);
-    assert_eq!(errors, vec!["doc#5: dup a".to_string(), "doc#7: dup c".to_string()]);
+    let mut t = Tally::default();
+    apply_unordered_write_errors(&we, &raw_idx, 3, &mut t);
+    assert_eq!(t.inserted, 1);
+    assert_eq!(t.errors, vec!["doc#5: dup a".to_string(), "doc#7: dup c".to_string()]);
 }
 
 #[test]
@@ -62,40 +61,42 @@ fn apply_ordered_write_error_only_counts_documents_strictly_before_the_failing_i
     // 2 documents (index 0, 1) actually landed — not batch_len - 1.
     let we = write_error(2, "E11000 duplicate key");
     let raw_idx = vec![100, 101, 102, 103]; // batch had 4 docs; only 3 were attempted before the stop
-    let mut inserted = 0u64;
-    let mut errors = Vec::new();
-    apply_ordered_write_error(&we, &raw_idx, &mut inserted, &mut errors);
-    assert_eq!(inserted, 2);
-    assert_eq!(errors, vec!["doc#102: E11000 duplicate key".to_string()]);
+    let mut t = Tally::default();
+    apply_ordered_write_error(&we, &raw_idx, &mut t);
+    assert_eq!(t.inserted, 2);
+    assert_eq!(t.errors, vec!["doc#102: E11000 duplicate key".to_string()]);
 }
 
 #[test]
 fn apply_ordered_write_error_handles_the_first_document_failing_immediately() {
     let we = write_error(0, "bad doc");
     let raw_idx = vec![7, 8, 9];
-    let mut inserted = 0u64;
-    let mut errors = Vec::new();
-    apply_ordered_write_error(&we, &raw_idx, &mut inserted, &mut errors);
-    assert_eq!(inserted, 0);
-    assert_eq!(errors, vec!["doc#7: bad doc".to_string()]);
+    let mut t = Tally::default();
+    apply_ordered_write_error(&we, &raw_idx, &mut t);
+    assert_eq!(t.inserted, 0);
+    assert_eq!(t.errors, vec!["doc#7: bad doc".to_string()]);
 }
 
 #[test]
-fn summarize_import_no_errors() {
-    let r = summarize_import(3, vec![]);
-    assert_eq!(r.inserted, 3);
-    assert_eq!(r.failed, 0);
-    assert!(r.errors.is_empty());
-}
-
-#[test]
-fn summarize_import_truncates_to_max() {
-    let errs: Vec<String> = (0..7).map(|i| format!("e{i}")).collect();
-    let r = summarize_import(2, errs);
-    assert_eq!(r.inserted, 2);
-    assert_eq!(r.failed, 7);
-    assert_eq!(r.errors.len(), MAX_IMPORT_ERRORS);
+fn a_tally_counts_every_failure_but_keeps_the_first_messages() {
+    let mut t = Tally { inserted: 2, ..Default::default() };
+    for i in 0..7 {
+        t.fail(format!("e{i}"));
+    }
+    t.fail_many(1000, "connection closed".into());
+    let r = t.into_result();
+    assert_eq!((r.inserted, r.failed, r.errors.len()), (2, 1007, MAX_IMPORT_ERRORS));
     assert_eq!(r.errors[0], "e0");
+}
+
+/// Nothing listens on the port: every document of the batch counts as failed, not one per batch.
+#[tokio::test]
+async fn a_batch_that_never_reached_the_server_fails_as_a_whole() {
+    let client = mongodb::Client::with_uri_str("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=200").await.unwrap();
+    let docs: Vec<_> = (0..3).map(|i| mongodb::bson::doc! { "_id": i }).collect();
+    let mut t = Tally::default();
+    insert_batch(&client.database("d").collection("c"), docs, &[0, 1, 2], InsertMode::SkipDuplicates, &mut t).await;
+    assert_eq!((t.inserted, t.failed, t.errors.len()), (0, 3, 1));
 }
 
 #[test]
@@ -105,17 +106,6 @@ fn write_text_file_creates_dirs_and_writes() {
     let _ = std::fs::remove_dir_all(&dir);
     write_text_file(path.to_string_lossy().to_string(), "hello world".into()).unwrap();
     assert_eq!(std::fs::read_to_string(&path).unwrap(), "hello world");
-    let _ = std::fs::remove_dir_all(&dir);
-}
-
-#[test]
-fn write_base64_file_decodes_and_rejects_garbage() {
-    let dir = std::env::temp_dir().join("lumiong_test_write_b64");
-    let path = dir.join("out.bin");
-    let _ = std::fs::remove_dir_all(&dir);
-    write_base64_file(path.to_string_lossy().to_string(), "aGk=".into()).unwrap();
-    assert_eq!(std::fs::read(&path).unwrap(), b"hi");
-    assert!(write_base64_file(path.to_string_lossy().to_string(), "!!".into()).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -266,5 +256,23 @@ async fn export_source_live_writes_what_the_query_shows() {
     assert!(export_json_progress("s".into(), "lumio_test".into(), "export_source_live".into(), out, path("o.json"), sink(), State::from(&state)).await.is_err());
 
     let _ = coll.drop().await;
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_unfinished_export_leaves_the_existing_file_alone() {
+    use std::io::Write;
+    let dir = std::env::temp_dir().join(format!("lumiong_output_file_{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let path = dir.join("sub").join("a.json");
+    let name = path.to_string_lossy().into_owned();
+    write_text_file(name.clone(), "old".into()).unwrap();
+    let mut w = OutputFile::create(&name).unwrap();
+    w.write_all(b"half").unwrap();
+    drop(w);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "old");
+    write_text_file(name, "new".into()).unwrap();
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+    assert_eq!(std::fs::read_dir(path.parent().unwrap()).unwrap().count(), 1, "no temporary file left");
     let _ = std::fs::remove_dir_all(&dir);
 }

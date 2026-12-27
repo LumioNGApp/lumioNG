@@ -31,6 +31,19 @@ impl Paths {
         Paths { config: root.join("config"), data: root.join("data"), log: root.join("log") }
     }
 
+    /// Creates the folders and closes them to other accounts (queries, logs and the audit trail are in
+    /// there). Windows profile folders already are.
+    pub fn make_private(&self) {
+        for dir in [&self.config, &self.data, &self.log] {
+            let _ = std::fs::create_dir_all(dir);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let _ = std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700));
+            }
+        }
+    }
+
     // Same names as Tauri's PathResolver, so code moved from the Tauri commands reads unchanged.
     pub fn app_config_dir(&self) -> Result<PathBuf, AppError> {
         Ok(self.config.clone())

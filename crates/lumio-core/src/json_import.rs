@@ -35,8 +35,7 @@ pub(crate) fn count_jsonl_lines<R: std::io::BufRead>(reader: R) -> Result<u64, A
 /// Peeks the first non-whitespace byte to choose the JSON-array vs. JSONL producer; an empty file is treated as JSONL.
 pub(crate) fn detect_json_array(path: &str) -> Result<bool, AppError> {
     use std::io::BufRead as _;
-    let file = std::fs::File::open(path).map_err(AppError::io)?;
-    let mut reader = std::io::BufReader::new(file);
+    let mut reader = crate::text_file::open_text(path)?;
     loop {
         let buf = reader.fill_buf().map_err(AppError::io)?;
         let Some(&b) = buf.first() else {

@@ -47,6 +47,8 @@ struct ClientHandler {
     port: u16,
     known_hosts_path: PathBuf,
     mismatch: Arc<Mutex<Option<HostKeyMismatch>>>,
+    /// Why a first key could not be stored.
+    unsaved: Arc<Mutex<Option<String>>>,
 }
 
 /// SHA-256 host key fingerprint as unpadded base64 (no `SHA256:` prefix) — the format russh 0.44
@@ -93,7 +95,10 @@ impl client::Handler for ClientHandler {
             Verdict::FirstUse => {
                 let updated = known_hosts::upsert(list, &self.host, self.port, &key_type, &fingerprint);
                 if let Err(e) = known_hosts::save(&self.known_hosts_path, &updated) {
-                    eprintln!("ssh tunnel: failed to persist trusted host key for {}:{}: {e}", self.host, self.port);
+                    // Unpinned, the next connection would trust any key again.
+                    tracing::error!("could not store the SSH host key of {}:{}: {e}", self.host, self.port);
+                    *lock(&self.unsaved) = Some(e.to_string());
+                    return Ok(false);
                 }
                 Ok(true)
             }
@@ -171,11 +176,13 @@ async fn connect_session_inner(cfg: &SshTunnelConfig, known_hosts_path: &Path) -
         ..Default::default()
     });
     let mismatch: Arc<Mutex<Option<HostKeyMismatch>>> = Arc::new(Mutex::new(None));
+    let unsaved: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let handler = ClientHandler {
         host: cfg.host.clone(),
         port: cfg.port,
         known_hosts_path: known_hosts_path.to_path_buf(),
         mismatch: mismatch.clone(),
+        unsaved: unsaved.clone(),
     };
     let mut session = client::connect(config, (cfg.host.as_str(), cfg.port), handler)
         .await
@@ -184,7 +191,10 @@ async fn connect_session_inner(cfg: &SshTunnelConfig, known_hosts_path: &Path) -
                 "SSH host key for {}:{} does not match the previously trusted key (expected {} fingerprint {}, got {} fingerprint {}). This could mean the server was reinstalled, or that the connection is being intercepted. If you trust this host, use \"Forget host key\" in the connection settings and reconnect.",
                 cfg.host, cfg.port, m.previous_key_type, m.previous_fingerprint, m.presented_key_type, m.presented_fingerprint
             )),
-            None => AppError::SshTunnel(e.to_string()),
+            None => AppError::SshTunnel(match lock(&unsaved).take() {
+                Some(why) => format!("The SSH host key of {}:{} could not be stored, so later connections could not be checked against it: {why}", cfg.host, cfg.port),
+                None => e.to_string(),
+            }),
         })?;
 
     let authenticated = match cfg.auth_method.as_str() {

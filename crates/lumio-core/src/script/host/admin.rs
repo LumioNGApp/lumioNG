@@ -1,5 +1,5 @@
-//! Admin/command-passthrough bindings: `__runCommand` (per-db) and `__adminCommand` (always against `admin`), each gated by the write/DDL denylist when the connection is read-only.
-use super::{audit_write, is_write_command, run_blocking, HostCtx};
+//! `__runCommand` (per-db) and `__adminCommand` (`admin`): read-only connections get reads and cluster administration only.
+use super::{audit_write, command_kind, is_write_command, run_to_end, CommandKind, HostCtx};
 use rquickjs::{Ctx, Function, Result as JsResult};
 
 /// Rejects a write/DDL command on a read-only connection -- shared by `__runCommand`/`__adminCommand`.
@@ -12,10 +12,14 @@ fn guard_write(h: &HostCtx, cmd: &mongodb::bson::Document) -> Result<(), crate::
     Ok(())
 }
 
-/// Runs `cmd` against `db`; a write/DDL command (per the denylist) leaves one audit line.
-async fn run_audited(h: &HostCtx, db: &str, cmd: mongodb::bson::Document) -> Result<mongodb::bson::Document, crate::error::AppError> {
-    let write_name = is_write_command(&cmd).then(|| cmd.keys().next().cloned().unwrap_or_default());
-    let reply = h.client.database(db).run_command(cmd).await.map_err(crate::error::AppError::from);
+/// Runs `cmd` against `db`; anything but a known read leaves one audit line, also when it was stopped or timed out.
+async fn run_audited(h: &HostCtx, db: &str, mut cmd: mongodb::bson::Document) -> Result<mongodb::bson::Document, crate::error::AppError> {
+    let write_name = (command_kind(&cmd) != CommandKind::Read).then(|| cmd.keys().next().cloned().unwrap_or_default());
+    if write_name.is_some() && !cmd.contains_key("maxTimeMS") {
+        cmd.insert("maxTimeMS", h.remaining_ms());
+    }
+    let run = async { Ok(h.client.database(db).run_command(cmd).await?) };
+    let reply = if write_name.is_some() { h.interruptible_write(run).await } else { h.interruptible(run).await };
     if let Some(name) = write_name {
         audit_write(h, &format!("runCommand:{name}"), db, None, &reply.as_ref().map(|_| None));
     }
@@ -31,7 +35,7 @@ pub(super) fn bind_run_command(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
         ctx.clone(),
         move |ctx: Ctx<'_>, db: String, cmd_json: String| -> JsResult<String> {
             let h = h.clone();
-            run_blocking(h.clone(), &ctx, async move {
+            run_to_end(h.clone(), &ctx, async move {
                 use crate::bson_json::doc_to_canonical_string;
 
                 let cmd = crate::json_bson::canonical_string_to_doc(&cmd_json)?;
@@ -54,7 +58,7 @@ pub(super) fn bind_admin_command(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
         ctx.clone(),
         move |ctx: Ctx<'_>, cmd_json: String| -> JsResult<String> {
             let h = h.clone();
-            run_blocking(h.clone(), &ctx, async move {
+            run_to_end(h.clone(), &ctx, async move {
                 use crate::bson_json::doc_to_canonical_string;
 
                 let cmd = crate::json_bson::canonical_string_to_doc(&cmd_json)?;
@@ -92,6 +96,7 @@ function __reply(){
   });
 }
 globalThis.__runCommand = function(db, cmd){ __lastCmdDb = db; __lastCmd = cmd; return __reply(); };
+globalThis.__cursorCommand = function(db, cmd){ __lastCmdDb = db; __lastCmd = cmd; return JSON.stringify({handle: 1, rows: [], exhausted: true}); };
 globalThis.__adminCommand = function(cmd){ __lastAdminCmd = cmd; return __reply(); };
 globalThis.__aggregate = function(db, coll, pipeline, opts){
   __lastAggPipeline = pipeline;
@@ -350,6 +355,25 @@ globalThis.__DBNAME = "testdb";
         assert!(capture(r#"sh.startBalancer()"#, "__lastAdminCmd").contains(r#""balancerStart":1"#));
         assert!(capture(r#"sh.stopBalancer()"#, "__lastAdminCmd").contains(r#""balancerStop":1"#));
         assert!(capture(r#"sh.isBalancerRunning()"#, "__lastAdminCmd").contains(r#""balancerStatus":1"#));
+    }
+
+    #[test]
+    fn sh_balancer_state_follows_the_mode_not_the_current_round() {
+        let state = |reply: &str| {
+            capture(&format!("__adminCommand = function(){{ return JSON.stringify({reply}); }};"), "String(sh.getBalancerState())")
+        };
+        assert_eq!(state(r#"{mode: "full", inBalancerRound: false}"#), "true");
+        assert_eq!(state(r#"{mode: "off", inBalancerRound: true}"#), "false");
+    }
+
+    #[test]
+    fn sh_auto_split_writes_the_setting() {
+        for (call, enabled) in [("sh.enableAutoSplit()", "true"), ("sh.disableAutoSplit()", "false")] {
+            let js = format!("globalThis.__w = []; __write = function(d, c, ops){{ __w = [d, c, ops]; return '{{}}'; }}; {call};");
+            let w = capture(&js, "__w.join(' ')");
+            assert!(w.starts_with("config settings ") && w.contains(r#""filter":{"_id":"autosplit"}"#), "{w}");
+            assert!(w.contains(&format!(r#""enabled":{enabled}"#)) && w.contains(r#""upsert":true"#), "{w}");
+        }
     }
 
     #[test]

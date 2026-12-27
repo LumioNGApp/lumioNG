@@ -309,3 +309,38 @@ fn store_calls_leave_the_tokio_runtime() {
     assert_eq!(nested, 7);
     assert_eq!(off_runtime(|| 3), 3, "outside a runtime it runs in place");
 }
+
+#[derive(Default)]
+struct MapEntries(std::cell::RefCell<std::collections::BTreeMap<String, String>>);
+
+impl Entries for MapEntries {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        Ok(self.0.borrow().get(account).cloned())
+    }
+    fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        self.0.borrow_mut().insert(account.into(), value.into());
+        Ok(())
+    }
+    fn delete(&self, account: &str) -> Result<(), String> {
+        self.0.borrow_mut().remove(account);
+        Ok(())
+    }
+}
+
+#[test]
+fn a_long_secret_is_stored_in_parts_and_leaves_none_behind() {
+    let e = MapEntries::default();
+    write_value(&e, "a", "short", 10).unwrap();
+    let long = "đ😀x".repeat(20);
+    write_value(&e, "a", &long, 10).unwrap();
+    assert!(e.0.borrow().len() > 2 && e.0.borrow().values().all(|v| v.starts_with(PARTS_MARK) || v.encode_utf16().count() <= 10));
+    assert_eq!(read_value(&e, "a").unwrap().as_deref(), Some(long.as_str()));
+    write_value(&e, "a", "short", 10).unwrap();
+    assert_eq!(e.0.borrow().len(), 1);
+    write_value(&e, "a", &long, 10).unwrap();
+    let part = e.0.borrow().keys().next_back().cloned().unwrap();
+    e.0.borrow_mut().remove(&part);
+    assert!(read_value(&e, "a").is_err(), "an incomplete secret is not a value");
+    delete_value(&e, "a").unwrap();
+    assert!(e.0.borrow().is_empty());
+}

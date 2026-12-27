@@ -27,7 +27,7 @@ async fn begin_query_op(
     timeout_ms: Option<u64>,
 ) -> Result<(Client, Arc<AtomicBool>, Instant), AppError> {
     let client = state.client(session_id).await?;
-    let cancel = state.begin_interactive(session_id).await;
+    let cancel = crate::state::run_cancel();
     Ok((client, cancel, deadline_from(timeout_ms)))
 }
 
@@ -54,16 +54,16 @@ pub(crate) fn parse_user_filter(filter: Option<&str>) -> Result<Document, AppErr
     }
 }
 
-/// Build the shared "filter + sort + projection" query from optional string args; default sort is `{_id: 1}` when empty/None.
+/// Build the shared "filter + sort + projection" query from optional string args; no sort (empty/None) stays no sort, as in mongosh.
 pub(crate) fn build_find_options(
     filter: Option<&str>,
     sort: Option<&str>,
     projection: Option<&str>,
-) -> Result<(Document, Document, Option<Document>), AppError> {
+) -> Result<(Document, Option<Document>, Option<Document>), AppError> {
     let filter_doc = parse_user_filter(filter)?;
     let sort_doc = match sort {
-        Some(s) if !s.trim().is_empty() => canonical_string_to_doc(s)?,
-        _ => doc! { "_id": 1 },
+        Some(s) if !s.trim().is_empty() => Some(canonical_string_to_doc(s)?).filter(|d| !d.is_empty()),
+        _ => None,
     };
     let projection_doc = match projection {
         Some(s) if !s.trim().is_empty() => Some(canonical_string_to_doc(s)?),
@@ -94,16 +94,19 @@ fn build_aggregate_stages(mut stages: Vec<Document>, skip: Option<i64>, limit: O
     stages
 }
 
-/// Build `{explain: {find: coll, filter, sort, [projection], [skip], [limit]}, verbosity: "executionStats"}`.
+/// Build `{explain: {find: coll, filter, [sort], [projection], [skip], [limit]}, verbosity: "executionStats"}`.
 fn build_explain_find_command(
     coll: &str,
     filter_doc: Document,
-    sort_doc: Document,
+    sort_doc: Option<Document>,
     proj_doc: Option<Document>,
     skip: i64,
     limit: Option<i64>,
 ) -> Document {
-    let mut find_cmd = doc! { "find": coll, "filter": filter_doc, "sort": sort_doc };
+    let mut find_cmd = doc! { "find": coll, "filter": filter_doc };
+    if let Some(s) = sort_doc {
+        find_cmd.insert("sort", s);
+    }
     if let Some(p) = proj_doc {
         find_cmd.insert("projection", p);
     }
@@ -226,7 +229,7 @@ pub async fn query_page(
     find_raw(find, skip, limit, None, app, state).await
 }
 
-/// Every match of a find: a collection tab's "Show all" (0.6.0 `export_query_progress`), under the
+/// Every match of a find: a collection tab's "Show all", under the
 /// same ceilings (`MAX_SHOW_ALL_DOCS` documents, `MAX_SHOW_ALL_BYTES` of ExtJSON). Over either it
 /// fails; it never returns a truncated set. `on_progress` gets the documents read so far, at most
 /// every [`PROGRESS_INTERVAL`].
@@ -314,7 +317,10 @@ async fn find_raw(f: Find, skip: i64, limit: i64, progress: Option<Channel<u64>>
         let progress = progress.clone();
         with_interrupt(cancel.clone(), deadline, async move {
             let collection = client.database(&db).collection::<Document>(&coll);
-            let mut q = collection.find(filter_doc).sort(sort_doc).skip(skip.max(0) as u64).limit(limit);
+            let mut q = collection.find(filter_doc).skip(skip.max(0) as u64).limit(limit);
+            if let Some(s) = sort_doc {
+                q = q.sort(s);
+            }
             if let Some(p) = proj_doc {
                 q = q.projection(p);
             }
@@ -664,17 +670,19 @@ mod tests {
     }
 
     #[test]
-    fn build_find_options_defaults_sort_to_id_asc() {
+    fn build_find_options_adds_no_sort_of_its_own() {
         let (filter, sort, proj) = build_find_options(None, None, None).unwrap();
         assert!(filter.is_empty());
-        assert_eq!(sort, doc! { "_id": 1 });
+        assert_eq!(sort, None);
         assert!(proj.is_none());
     }
 
     #[test]
-    fn build_find_options_empty_sort_defaults_to_id_asc() {
-        let (_, sort, _) = build_find_options(None, Some(""), None).unwrap();
-        assert_eq!(sort, doc! { "_id": 1 });
+    fn build_find_options_reads_an_empty_sort_as_none() {
+        for s in ["", "{}"] {
+            assert_eq!(build_find_options(None, Some(s), None).unwrap().1, None);
+        }
+        assert_eq!(build_find_options(None, Some(r#"{"a":-1}"#), None).unwrap().1, Some(doc! { "a": -1 }));
     }
 
     #[test]
@@ -727,7 +735,6 @@ mod tests {
                 "explain": {
                     "find": "orders",
                     "filter": filter,
-                    "sort": sort,
                 },
                 "verbosity": "executionStats",
             }

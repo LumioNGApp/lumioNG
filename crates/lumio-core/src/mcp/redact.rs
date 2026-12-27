@@ -79,49 +79,110 @@ pub fn redact_document(d: Document, patterns: &[String]) -> Document {
         .collect()
 }
 
-/// The first field name in a query document (a filter or sort, including dotted paths and nested
-/// operators) that matches a pattern. Lets a model's filter be refused instead of used as an oracle
-/// ("count the documents whose password starts with a…").
+/// Server error text without the document values it may quote (a duplicate key, a failed conversion).
+pub fn redact_error(text: &str) -> String {
+    static VALUES: std::sync::LazyLock<regex::Regex> =
+        std::sync::LazyLock::new(|| regex::Regex::new(r#"(?s)(dup key: |errInfo: |details: )\{.*\}|(?i)((?:parse|parsing|convert)\b[^'"]*)(?:'[^']*'|"[^"]*")"#).expect("valid pattern"));
+    VALUES.replace_all(text, format!("$1$2{REDACTED}")).into_owned()
+}
+
+/// The first hidden field a query names or reads: such a filter would answer questions about its value.
+pub fn first_redacted_in_query(d: &Document, patterns: &[String]) -> Option<String> {
+    first_redacted_field(d, patterns).or_else(|| first_redacted_in_expression(d, patterns))
+}
+
+/// The first redacted field *named* in `d` (see [`first_redacted_in_query`]).
 pub fn first_redacted_field(d: &Document, patterns: &[String]) -> Option<String> {
     if patterns.is_empty() {
         return None;
     }
-    for (k, v) in d {
-        if !k.starts_with('$') && k.split('.').any(|seg| field_matches(seg, patterns)) {
+    d.iter().find_map(|(k, v)| {
+        if !k.starts_with('$') && path_matches(k, patterns) {
             return Some(k.clone());
         }
-        let found = match v {
-            Bson::Document(sub) => first_redacted_field(sub, patterns),
-            Bson::Array(items) => items.iter().find_map(|b| b.as_document().and_then(|sub| first_redacted_field(sub, patterns))),
-            _ => None,
-        };
-        if found.is_some() {
-            return found;
-        }
-    }
-    None
+        named_in(v, patterns)
+    })
 }
 
-/// Like [`first_redacted_field`] for every stage of an aggregation pipeline, and also for field
-/// references inside expressions (`"$password"`, `"$auth.token"`): `$group: {_id: "$password"}` or
-/// `$project: {x: "$password"}` would otherwise read or copy a hidden value.
-/// Limitation: indirect access (`$$ROOT`, `$getField` with a computed name, `$objectToArray`) is not
-/// analysed, so a determined model can still reach a hidden field through an aggregation.
+fn named_in(v: &Bson, patterns: &[String]) -> Option<String> {
+    match v {
+        Bson::Document(sub) => first_redacted_field(sub, patterns),
+        Bson::Array(items) => items.iter().find_map(|b| named_in(b, patterns)),
+        _ => None,
+    }
+}
+
+fn path_matches(path: &str, patterns: &[String]) -> bool {
+    path.split('.').any(|seg| field_matches(seg, patterns))
+}
+
+/// Like [`first_redacted_in_query`] for every stage of an aggregation pipeline.
 pub fn first_redacted_in_pipeline(stages: &[Document], patterns: &[String]) -> Option<String> {
+    stages.iter().find_map(|st| first_redacted_in_query(st, patterns))
+}
+
+/// What the expressions in `d` read of a hidden field, or an operator that can reach any field without
+/// naming it (server-side JavaScript, `$objectToArray`, a computed `$getField`).
+pub fn first_redacted_in_expression(d: &Document, patterns: &[String]) -> Option<String> {
     if patterns.is_empty() {
         return None;
     }
-    stages.iter().find_map(|st| first_redacted_field(st, patterns).or_else(|| first_redacted_reference(&Bson::Document(st.clone()), patterns)))
+    reads_of(&Bson::Document(d.clone()), patterns)
 }
 
-fn first_redacted_reference(v: &Bson, patterns: &[String]) -> Option<String> {
+/// Operators whose argument may read any field by a name the check cannot see.
+const OPAQUE_OPERATORS: [&str; 4] = ["$where", "$function", "$accumulator", "$objectToArray"];
+/// Stage options holding a field name without the `$`.
+const FIELD_NAME_OPTIONS: [&str; 5] = ["localField", "foreignField", "connectFromField", "connectToField", "path"];
+
+/// A hidden field an Atlas `$search` / `$vectorSearch` stage looks into; a wildcard path or a free-form
+/// query string can reach any field.
+fn searched(v: &Bson, patterns: &[String]) -> Option<String> {
+    let named = |x: &Bson| x.as_str().filter(|n| path_matches(n, patterns)).map(str::to_string);
+    match v {
+        Bson::Document(d) => d.iter().find_map(|(k, x)| match k.as_str() {
+            "queryString" | "wildcard" if k == "queryString" || x.as_str().is_some() => Some(k.clone()),
+            "path" | "defaultPath" | "value" => named(x)
+                .or_else(|| x.as_array().and_then(|a| a.iter().find_map(named)))
+                .or_else(|| searched(x, patterns)),
+            _ if path_matches(k, patterns) => Some(k.clone()),
+            _ => searched(x, patterns),
+        }),
+        Bson::Array(a) => a.iter().find_map(|x| searched(x, patterns)),
+        _ => None,
+    }
+}
+
+fn reads_of(v: &Bson, patterns: &[String]) -> Option<String> {
     match v {
         Bson::String(s) => {
-            let path = s.strip_prefix('$').filter(|p| !p.starts_with('$'))?;
-            path.split('.').any(|seg| field_matches(seg, patterns)).then(|| s.clone())
+            let path = s.strip_prefix('$')?;
+            path_matches(path.trim_start_matches('$'), patterns).then(|| s.clone())
         }
-        Bson::Document(d) => d.values().find_map(|x| first_redacted_reference(x, patterns)),
-        Bson::Array(a) => a.iter().find_map(|x| first_redacted_reference(x, patterns)),
+        Bson::Document(d) => d.iter().find_map(|(k, x)| {
+            if OPAQUE_OPERATORS.contains(&k.as_str()) {
+                return Some(k.clone());
+            }
+            if matches!(k.as_str(), "$search" | "$searchMeta" | "$vectorSearch") {
+                return searched(x, patterns);
+            }
+            if k == "$getField" {
+                let name = x.as_document().map_or(Some(x), |f| f.get("field"));
+                let name = name.map(|n| n.as_document().and_then(|l| l.get("$literal")).unwrap_or(n));
+                match name.and_then(Bson::as_str).filter(|n| !n.starts_with('$')) {
+                    Some(n) if !path_matches(n, patterns) => {}
+                    Some(n) => return Some(n.to_string()),
+                    None => return Some(k.clone()),
+                }
+            }
+            if FIELD_NAME_OPTIONS.contains(&k.as_str()) {
+                if let Some(n) = x.as_str().filter(|n| path_matches(n.trim_start_matches('$'), patterns)) {
+                    return Some(n.to_string());
+                }
+            }
+            reads_of(x, patterns)
+        }),
+        Bson::Array(a) => a.iter().find_map(|x| reads_of(x, patterns)),
         _ => None,
     }
 }
@@ -129,6 +190,14 @@ fn first_redacted_reference(v: &Bson, patterns: &[String]) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn error_text_keeps_no_document_values() {
+        let e = redact_error("E11000 duplicate key error collection: d.c index: email_1 dup key: { email: \"a@b.c\" }");
+        assert!(e.contains("index: email_1") && !e.contains("a@b.c"), "{e}");
+        assert!(!redact_error("Failed to parse number 'secret1' in $convert with no onError value").contains("secret1"));
+        assert_eq!(redact_error("unknown operator: $foo"), "unknown operator: $foo");
+    }
     use mongodb::bson::doc;
 
     #[test]
@@ -149,6 +218,42 @@ mod tests {
         assert!(first_redacted_in_pipeline(&[doc! { "$project": { "x": "$profile.ssn" } }], &p).is_some());
         assert!(first_redacted_in_pipeline(&[doc! { "$match": { "a": 1 } }, doc! { "$group": { "_id": "$city" } }], &p).is_none());
         assert!(first_redacted_in_pipeline(&[doc! { "$match": { "password": 1 } }], &[]).is_none());
+    }
+
+    #[test]
+    fn indirect_reads_of_a_hidden_field_are_found() {
+        let p = pats(&["*password*", "ssn"]);
+        let q = |d: Document| first_redacted_in_query(&d, &p);
+        assert!(q(doc! { "$expr": { "$eq": ["$password", "x"] } }).is_some());
+        assert!(q(doc! { "$expr": { "$gt": ["$$ROOT.auth.userPassword", "a"] } }).is_some());
+        assert!(q(doc! { "$expr": { "$gt": [{ "$getField": "password" }, "a"] } }).is_some());
+        assert!(q(doc! { "$expr": { "$gt": [{ "$getField": { "field": { "$literal": "ssn" }, "input": "$$CURRENT" } }, "a"] } }).is_some());
+        assert!(q(doc! { "$expr": { "$gt": [{ "$getField": { "field": { "$concat": ["pass", "word"] } } }, "a"] } }).is_some(), "a computed name can be any field");
+        assert!(q(doc! { "$where": "this.password > 'a'" }).is_some());
+        assert!(q(doc! { "$and": [[{ "password": 1 }]] }).is_some());
+        assert!(q(doc! { "$expr": { "$gt": ["$qty", { "$getField": "price" }] }, "city": "Hue" }).is_none());
+        // A projection may name a hidden field (masked in the result) but not copy it.
+        assert!(first_redacted_in_expression(&doc! { "password": 1, "name": 1 }, &p).is_none());
+        assert!(first_redacted_in_expression(&doc! { "x": "$password" }, &p).is_some());
+        let lookup = |f: &str| first_redacted_in_pipeline(&[doc! { "$lookup": { "from": "users", "localField": "k", "foreignField": f, "as": "u" } }], &p);
+        assert!(lookup("password").is_some());
+        assert!(lookup("_id").is_none());
+        assert!(first_redacted_in_pipeline(&[doc! { "$project": { "kv": { "$objectToArray": "$$ROOT" } } }], &p).is_some());
+        assert!(first_redacted_in_query(&doc! { "$where": "1" }, &[]).is_none());
+    }
+
+    #[test]
+    fn atlas_search_cannot_test_a_hidden_field() {
+        let p = pats(&["*password*", "ssn"]);
+        let s = |d: Document| first_redacted_in_pipeline(&[doc! { "$search": d }], &p);
+        assert!(s(doc! { "text": { "query": "a", "path": "password" } }).is_some());
+        assert!(s(doc! { "text": { "query": "a", "path": ["name", "password"] } }).is_some());
+        assert!(s(doc! { "text": { "query": "a", "path": { "wildcard": "pass*" } } }).is_some());
+        assert!(s(doc! { "text": { "query": "a", "path": [{ "value": "ssn", "multi": "x" }] } }).is_some());
+        assert!(s(doc! { "queryString": { "defaultPath": "name", "query": "password:a*" } }).is_some());
+        assert!(s(doc! { "compound": { "must": [{ "text": { "query": "a", "path": "auth.userPassword" } }] } }).is_some());
+        assert!(s(doc! { "text": { "query": "password", "path": ["name", "city"] } }).is_none());
+        assert!(s(doc! { "wildcard": { "query": "a*", "path": "name" } }).is_none());
     }
 
     fn pats(p: &[&str]) -> Vec<String> {

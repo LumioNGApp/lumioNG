@@ -43,9 +43,10 @@ fn edit_enc(c: &mut SavedConnection, mut f: impl FnMut(&str, &str) -> Option<Str
     false
 }
 
-/// Unwraps sealed fields after loading. With `use_vault` false (a credential store is present) or
-/// a locked/mismatched vault, sealed fields are blanked and held instead of opened.
-pub fn open_list(list: &mut [SavedConnection], session: &VaultSession, use_vault: bool) -> Held {
+/// Unwraps sealed fields after loading. With a locked or mismatched vault they are blanked and held
+/// instead. A file sealed on a run without a credential store is opened here when there is one again,
+/// and its secrets then move to the store.
+pub fn open_list(list: &mut [SavedConnection], session: &VaultSession) -> Held {
     let mut held = Held::new();
     for c in list.iter_mut() {
         let id = c.id;
@@ -53,8 +54,7 @@ pub fn open_list(list: &mut [SavedConnection], session: &VaultSession, use_vault
             if !vault::is_sealed(value) {
                 return None;
             }
-            let opened = if use_vault { session.with(|v| v.open(value)) } else { None };
-            match opened {
+            match session.with(|v| v.open(value)) {
                 Some(Ok(plain)) => Some(plain),
                 other => {
                     if matches!(other, Some(Err(_))) {
@@ -164,16 +164,25 @@ fn restore(c: &mut SavedConnection, fields: &[(String, String)]) {
     }
 }
 
-/// `"not_needed"` (a credential store exists), `"uninitialized"` (no vault yet), `"locked"` or `"unlocked"`.
-pub fn vault_status(store: &dyn SecretStore, ctx: &VaultCtx) -> &'static str {
-    if store.available() {
+/// `"not_needed"` (a credential store exists and nothing is sealed), `"uninitialized"` (no vault yet),
+/// `"locked"` or `"unlocked"`.
+pub fn vault_status(store: &dyn SecretStore, ctx: &VaultCtx, registry_path: &Path) -> &'static str {
+    if store.available() && !holds_sealed(ctx, registry_path) {
         return "not_needed";
     }
     match vault::read_file(&ctx.path) {
+        Ok(None) if store.available() => "not_needed",
         Ok(None) => "uninitialized",
         _ if ctx.session.is_unlocked() => "unlocked",
         _ => "locked",
     }
+}
+
+/// Whether any stored secret needs the vault to be read.
+fn holds_sealed(ctx: &VaultCtx, registry_path: &Path) -> bool {
+    let sealed = |c: &SavedConnection| enc_fields(c).iter().any(|(_, v)| vault::is_sealed(v));
+    registry::load(registry_path).is_ok_and(|l| l.iter().any(sealed))
+        || [tokens_path(ctx), atlas_path(ctx), csfle_path(ctx)].iter().any(|p| p.exists())
 }
 
 /// Seals every plain `*Enc` value in the registry file (the one-time migration of a fallback file).
@@ -237,8 +246,16 @@ pub fn vault_unlock(ctx: &VaultCtx, registry_path: &Path, password: &str) -> Res
 /// "Forgot master password": drops the vault and blanks every sealed field. Connections stay; there
 /// is no way back to the sealed values.
 pub fn vault_reset(ctx: &VaultCtx, registry_path: &Path) -> Result<(), AppError> {
-    // The sealed OIDC refresh tokens and named secrets are unreadable without the vault: drop them
-    // first. A failure here is logged, never allowed to leave the reset half done.
+    let mut list = registry::load(registry_path)?;
+    let mut cleared = false;
+    for c in list.iter_mut() {
+        cleared |= edit_enc(c, |_, value| vault::is_sealed(value).then(String::new));
+    }
+    if cleared {
+        registry::save(registry_path, &list)?;
+    }
+    // The sealed OIDC refresh tokens and named secrets are unreadable without the vault. A failure here
+    // is logged, never allowed to leave the reset half done.
     for path in [tokens_path(ctx), atlas_path(ctx), csfle_path(ctx)] {
         match std::fs::remove_file(&path) {
             Ok(()) => {}
@@ -248,14 +265,6 @@ pub fn vault_reset(ctx: &VaultCtx, registry_path: &Path) -> Result<(), AppError>
                 tracing::warn!(error = %e, "vault reset: could not delete {name}");
             }
         }
-    }
-    let mut list = registry::load(registry_path)?;
-    let mut cleared = false;
-    for c in list.iter_mut() {
-        cleared |= edit_enc(c, |_, value| vault::is_sealed(value).then(String::new));
-    }
-    if cleared {
-        registry::save(registry_path, &list)?;
     }
     match std::fs::remove_file(&ctx.path) {
         Ok(()) => {}

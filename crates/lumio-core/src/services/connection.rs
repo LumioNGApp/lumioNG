@@ -117,6 +117,20 @@ pub(crate) fn single_direct_host(opts: &ClientOptions, is_srv: bool) -> Result<(
     first_host(opts, "An HTTP proxy")
 }
 
+/// Hosts a browser sign-in token may be sent to (the driver's own list).
+const OIDC_HOSTS: [&str; 8] =
+    ["*.mongodb.net", "*.mongodb-qa.net", "*.mongodb-dev.net", "*.mongodbgov.net", "*.mongo.com", "localhost", "127.0.0.1", "::1"];
+
+/// Behind the proxy forwarder the driver only sees 127.0.0.1, so the check it makes on the server's
+/// name happens here. An SSH tunnel names its server on a machine the user signed in to: not checked.
+fn check_oidc_host(opts: &ClientOptions, host: &str) -> Result<(), AppError> {
+    let allowed = |p: &&str| p.strip_prefix('*').map_or(*p == host, |suffix| host.ends_with(suffix));
+    if needs_human_oidc(opts) && !OIDC_HOSTS.iter().any(allowed) {
+        return Err(AppError::Connection(format!("Browser sign-in is only allowed for MongoDB Atlas hosts, not {host}")));
+    }
+    Ok(())
+}
+
 /// Points the driver at a local forwarder (SSH tunnel or HTTP proxy) instead of the URI's hosts.
 pub(crate) fn route_via_local(opts: &mut ClientOptions, local_port: u16) {
     opts.hosts = vec![ServerAddress::Tcp { host: "127.0.0.1".into(), port: Some(local_port) }];
@@ -166,6 +180,7 @@ async fn open_client(
         Some(cfg) => {
             let is_srv = uri.trim_start().to_lowercase().starts_with("mongodb+srv");
             let (remote_host, remote_port) = single_direct_host(&opts, is_srv)?;
+            check_oidc_host(&opts, &remote_host)?;
             let t = http_proxy_tunnel::open(&cfg, &remote_host, remote_port).await?;
             route_via_local(&mut opts, t.local_port);
             Some(t)
@@ -209,9 +224,16 @@ pub async fn connect(
     connection_id: Option<u32>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
+    let attempt = state.begin_connect(&session_id);
+    // A reconnect binds the same fixed local port the old tunnel still holds.
+    if ssh.as_ref().is_some_and(|s| s.local_port.is_some()) {
+        state.close_tunnel(&session_id).await;
+    }
     let opened = open_client(&app, &uri, ssh, proxy, connection_id).await?;
     let session = Session { read_only, label: label.unwrap_or_default(), environment: environment.unwrap_or_default(), ..opened };
-    state.insert_session(session_id, session).await;
+    if !state.finish_connect(session_id, attempt, session).await {
+        return Err(AppError::Connection("closed while connecting".into()));
+    }
     Ok(())
 }
 
@@ -220,9 +242,10 @@ pub async fn set_session_meta(
     session_id: String,
     label: String,
     environment: String,
+    read_only: bool,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    state.set_meta(&session_id, label, environment).await
+    state.set_meta(&session_id, label, environment, read_only).await
 }
 
 /// Validates a connection (SSH tunnel + Mongo auth/TLS) without opening a session — the client
@@ -234,6 +257,8 @@ pub async fn test_connection(
     proxy: Option<ProxyConfig>,
     connection_id: Option<u32>,
 ) -> Result<(), AppError> {
+    // Any free local port will do: the fixed one may be held by this connection's open session.
+    let ssh = ssh.map(|s| SshTunnelConfig { local_port: None, ..s });
     open_client(&app, &uri, ssh, proxy, connection_id).await?;
     Ok(())
 }
@@ -321,8 +346,7 @@ pub(crate) fn known_hosts_path(app: &AppHandle) -> Result<PathBuf, AppError> {
 /// the server presents (first use again) — the escape hatch for a legitimate host key rotation.
 pub fn forget_ssh_host_key(app: AppHandle, host: String, port: u16) -> Result<(), AppError> {
     let path = known_hosts_path(&app)?;
-    let list = known_hosts::forget(known_hosts::load(&path)?, &host, port);
-    known_hosts::save(&path, &list)
+    known_hosts::forget_in_file(&path, &host, port)
 }
 
 fn vault_path(app: &AppHandle) -> Result<PathBuf, AppError> {
@@ -342,13 +366,12 @@ fn load_full(
     ctx: &VaultCtx,
 ) -> Result<(Vec<SavedConnection>, Vec<SavedConnection>, Locked, Held), AppError> {
     let mut list = registry::load(path)?;
-    // The vault is only ever consulted when there is no credential store.
-    let use_vault = !store.available();
-    let held = secrets::open_list(&mut list, ctx.session, use_vault);
+    let held = secrets::open_list(&mut list, ctx.session);
     let locked = secrets::fill(&mut list, store);
     if secrets::needs_migration(&list, store) {
         let mut file = secrets::sync(&list, &list, &locked, store);
-        secrets::seal_list(&mut file, &list, &held, ctx, use_vault)?;
+        // The vault seals only when there is no credential store.
+        secrets::seal_list(&mut file, &list, &held, ctx, !store.available())?;
         registry::save(path, &file)?;
         let flags: Vec<bool> = file.iter().map(|c| c.secrets_in_keychain).collect();
         for (c, f) in list.iter_mut().zip(flags) {
@@ -373,6 +396,9 @@ fn update_registry_at(
     }
     let after = change(list);
     let mut file = secrets::sync(&before, &after, &locked, store);
+    if store.available() && secrets::refused(&before, &file) {
+        return Err(AppError::Vault("keychain_refused".into()));
+    }
     // Refuses (nothing written) rather than let a secret reach the file protected only by XOR.
     secrets::seal_list(&mut file, &before, &held, ctx, !store.available())?;
     registry::save(path, &file)?;
@@ -424,15 +450,22 @@ pub async fn save_connection(
 ) -> Result<Vec<SavedConnection>, AppError> {
     // "Save without password": the user chose no secret, so sealed values held for this connection go too.
     let drop_held = if clear_secrets == Some(true) { id } else { None };
-    registry_job(app, move |app, vault| update_app_registry(app, vault, drop_held, |list| registry::upsert(list, id, input))).await
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
+    registry_job(app, move |app, vault| {
+        update_app_registry(app, vault, drop_held, |list| match id {
+            Some(_) => registry::upsert(list, id, input),
+            None => registry::insert_new(list, input, registry::id_floor(now)),
+        })
+    })
+    .await
 }
 pub async fn delete_connection(app: AppHandle, id: u32) -> Result<Vec<SavedConnection>, AppError> {
     registry_job(app, move |app, vault| {
-        // A deleted connection must not leave its OIDC refresh token behind.
+        let list = update_app_registry(app, vault, None, |list| registry::remove(list, id))?;
+        // Only once it is really gone: its OIDC refresh token, encryption settings and KMS credentials.
         oidc_human::TokenPersist::forget(&AppTokens { app: app.clone(), id });
-        // ...nor its encryption settings and KMS credentials.
         csfle::forget_connection(app, vault, id);
-        update_app_registry(app, vault, None, |list| registry::remove(list, id))
+        Ok(list)
     })
     .await
 }
@@ -443,16 +476,24 @@ pub fn secret_storage() -> &'static str {
     if OsKeychain.available() { "keychain" } else { "file" }
 }
 
-/// Whether the saved secrets can be read: `"not_needed"` (OS credential store), `"locked"` (ask for
+/// Whether the saved secrets can be read: `"not_needed"` (all in the OS credential store), `"locked"` (ask for
 /// the master password), `"unlocked"`, or `"uninitialized"` (file fallback, no master password yet).
 pub fn vault_status(app: AppHandle, vault: State<'_, VaultSession>) -> Result<&'static str, AppError> {
-    Ok(secrets::vault_status(&OsKeychain, &vault_ctx(&app, &vault)?))
+    Ok(secrets::vault_status(&OsKeychain, &vault_ctx(&app, &vault)?, &registry_path(&app)?))
 }
 
 /// Unlocks the vault; a wrong password is an error of kind `Vault`. Argon2id runs off the main thread.
 pub async fn vault_unlock(app: AppHandle, password: String) -> Result<(), AppError> {
     let password = zeroize::Zeroizing::new(password);
-    registry_job(app, move |app, vault| secrets::vault_unlock(&vault_ctx(app, vault)?, &registry_path(app)?, &password)).await
+    registry_job(app, move |app, vault| {
+        let (ctx, path) = (vault_ctx(app, vault)?, registry_path(app)?);
+        secrets::vault_unlock(&ctx, &path, &password)?;
+        if OsKeychain.available() {
+            secrets::move_named_to_store(&OsKeychain, &ctx);
+        }
+        Ok(())
+    })
+    .await
 }
 
 /// First-time setup: creates the vault with `password` and seals the secrets already in the file.
@@ -492,6 +533,16 @@ mod oidc_tests {
         assert!(!needs_human_oidc(&opts("mongodb://h/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:k8s").await));
         assert!(!needs_human_oidc(&opts("mongodb://h/?authMechanism=MONGODB-OIDC&authMechanismProperties=ENVIRONMENT:azure,TOKEN_RESOURCE:api%3A%2F%2Fx").await));
         assert!(!needs_human_oidc(&opts("mongodb://u:p@h/").await));
+    }
+
+    #[tokio::test]
+    async fn a_proxied_browser_sign_in_only_goes_to_allowed_hosts() {
+        let human = opts("mongodb://h/?authMechanism=MONGODB-OIDC").await;
+        assert!(check_oidc_host(&human, "c0.ab1.mongodb.net").is_ok() && check_oidc_host(&human, "localhost").is_ok());
+        for host in ["evil.example", "evilmongodb.net", "mongodb.net.evil.example"] {
+            assert!(check_oidc_host(&human, host).is_err(), "{host}");
+        }
+        assert!(check_oidc_host(&opts("mongodb://u:p@h/").await, "evil.example").is_ok());
     }
 
     #[tokio::test]
@@ -636,17 +687,17 @@ mod registry_secret_tests {
 
         // After a restart the file is sealed, so the list shows no secret until unlock.
         let restarted = VaultSession::default();
-        assert_eq!(secrets::vault_status(&store, &ctx(&path, &restarted)), "locked");
+        assert_eq!(secrets::vault_status(&store, &ctx(&path, &restarted), &path), "locked");
         assert_eq!(load_full(&path, &store, &ctx(&path, &restarted)).unwrap().1[0].password_enc, "");
         // An unrelated save while locked keeps the seal.
         update_registry_at(&path, &store, &ctx(&path, &restarted), None, |l| registry::touch(l, 1, 9)).unwrap();
         assert!(registry::load(&path).unwrap()[0].password_enc.starts_with("vault:v1:"));
         // Wrong password changes nothing; the right one unlocks.
         assert!(secrets::vault_unlock(&ctx(&path, &restarted), &path, "nope-nope").is_err());
-        assert_eq!(secrets::vault_status(&store, &ctx(&path, &restarted)), "locked");
+        assert_eq!(secrets::vault_status(&store, &ctx(&path, &restarted), &path), "locked");
         secrets::vault_unlock(&ctx(&path, &restarted), &path, MASTER).unwrap();
         assert_eq!(load_full(&path, &store, &ctx(&path, &restarted)).unwrap().1[0].password_enc, "legacy-enc");
-        assert_eq!(secrets::vault_status(&store, &ctx(&path, &restarted)), "unlocked");
+        assert_eq!(secrets::vault_status(&store, &ctx(&path, &restarted), &path), "unlocked");
     }
 
     #[test]
@@ -733,7 +784,7 @@ mod registry_secret_tests {
         let restarted = VaultSession::default();
         assert!(secrets::vault_unlock(&ctx(&path, &restarted), &path, MASTER).is_err());
         assert!(!restarted.is_unlocked());
-        assert_eq!(secrets::vault_status(&no_store(), &ctx(&path, &restarted)), "locked");
+        assert_eq!(secrets::vault_status(&no_store(), &ctx(&path, &restarted), &path), "locked");
     }
 
     #[test]
@@ -759,7 +810,7 @@ mod registry_secret_tests {
         let path = temp("keychain_vault");
         let session = VaultSession::default();
         let store = MemoryStore::default();
-        assert_eq!(secrets::vault_status(&store, &ctx(&path, &session)), "not_needed");
+        assert_eq!(secrets::vault_status(&store, &ctx(&path, &session), &path), "not_needed");
         update_registry_at(&path, &store, &ctx(&path, &session), None, |l| registry::upsert(l, None, input("enc-secret"))).unwrap();
         load_full(&path, &store, &ctx(&path, &session)).unwrap();
         assert!(!path.with_file_name("vault.json").exists());
@@ -770,6 +821,23 @@ mod registry_secret_tests {
         update_registry_at(&path, &store, &ctx(&path, &session), None, |l| registry::touch(l, 1, 3)).unwrap();
         assert!(!std::fs::read_to_string(&path).unwrap().contains("vault:v1:"));
         assert!(!path.with_file_name("vault.json").exists());
+    }
+
+    #[test]
+    fn secrets_sealed_without_a_credential_store_move_to_it_once_unlocked() {
+        let path = legacy_file("store_is_back", "p1");
+        secrets::vault_setup(&ctx(&path, &VaultSession::default()), &path, MASTER).unwrap();
+        let (store, session) = (MemoryStore::default(), VaultSession::default());
+        let c = ctx(&path, &session);
+        assert_eq!(secrets::vault_status(&store, &c, &path), "locked");
+        // Locked: an unrelated save keeps the sealed value.
+        update_registry_at(&path, &store, &c, None, |l| registry::touch(l, 1, 3)).unwrap();
+        assert!(std::fs::read_to_string(&path).unwrap().contains("vault:v1:"));
+        secrets::vault_unlock(&c, &path, MASTER).unwrap();
+        assert_eq!(load_full(&path, &store, &c).unwrap().1[0].password_enc, "p1");
+        assert!(!std::fs::read_to_string(&path).unwrap().contains("vault:v1:"));
+        assert_eq!(load_full(&path, &store, &ctx(&path, &VaultSession::default())).unwrap().1[0].password_enc, "p1");
+        assert_eq!(secrets::vault_status(&store, &c, &path), "not_needed");
     }
 
     #[test]
@@ -795,7 +863,7 @@ mod registry_secret_tests {
         assert_eq!(list.len(), 1);
         assert_eq!(secrets::Secrets::of(&list[0]), secrets::Secrets::default());
         assert!(!path.with_file_name("vault.json").exists());
-        assert_eq!(secrets::vault_status(&no_store(), &ctx(&path, &restarted)), "uninitialized");
+        assert_eq!(secrets::vault_status(&no_store(), &ctx(&path, &restarted), &path), "uninitialized");
     }
 }
 

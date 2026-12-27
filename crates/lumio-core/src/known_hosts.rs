@@ -54,7 +54,9 @@ pub fn forget(list: Vec<KnownHost>, host: &str, port: u16) -> Vec<KnownHost> {
 /// Missing file → Ok(vec![]); malformed JSON → Parse error; other read errors → Io error.
 pub fn load(path: &Path) -> Result<Vec<KnownHost>, AppError> {
     match std::fs::read_to_string(path) {
-        Ok(s) => serde_json::from_str(&s).map_err(|e| AppError::Parse(e.to_string())),
+        Ok(s) => serde_json::from_str(&s).map_err(|e| {
+            AppError::Parse(format!("the trusted SSH host keys file is damaged ({e}); use \"Forget host key\" or delete {}", path.display()))
+        }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(AppError::io(e)),
     }
@@ -65,7 +67,20 @@ pub fn save(path: &Path, list: &[KnownHost]) -> Result<(), AppError> {
         std::fs::create_dir_all(dir).map_err(AppError::io)?;
     }
     let s = serde_json::to_string_pretty(list).map_err(|e| AppError::Serialize(e.to_string()))?;
-    std::fs::write(path, s).map_err(AppError::io)
+    crate::registry::write_atomic(path, s.as_bytes())
+}
+
+/// Forgets `(host, port)` in the file at `path`. A damaged file is set aside as `.damaged` and
+/// replaced by an empty one: no key in it can be read any more.
+pub fn forget_in_file(path: &Path, host: &str, port: u16) -> Result<(), AppError> {
+    let list = match load(path) {
+        Err(AppError::Parse(_)) => {
+            std::fs::rename(path, path.with_extension("json.damaged")).map_err(AppError::io)?;
+            Vec::new()
+        }
+        other => other?,
+    };
+    save(path, &forget(list, host, port))
 }
 
 #[cfg(test)]
@@ -128,6 +143,19 @@ mod tests {
     fn upsert_replaces_existing_entry_for_same_host_and_port() {
         let list = upsert(vec![host("h", 22, "ssh-ed25519", "AAA")], "h", 22, "ssh-ed25519", "BBB");
         assert_eq!(list, vec![host("h", 22, "ssh-ed25519", "BBB")]);
+    }
+
+    #[test]
+    fn forgetting_repairs_a_damaged_file_and_keeps_a_copy() {
+        let dir = std::env::temp_dir().join("lumiong_test_known_hosts_repair");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("known_hosts.json");
+        std::fs::write(&path, "[{\"host\":").unwrap();
+        assert!(load(&path).is_err());
+        forget_in_file(&path, "h", 22).unwrap();
+        assert_eq!(load(&path).unwrap(), vec![]);
+        assert_eq!(std::fs::read_to_string(dir.join("known_hosts.json.damaged")).unwrap(), "[{\"host\":");
     }
 
     #[test]

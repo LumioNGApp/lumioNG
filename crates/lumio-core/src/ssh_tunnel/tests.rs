@@ -227,6 +227,14 @@ async fn reopens_after_channel_drop() {
     assert_eq!(echo_roundtrip(port, b"after").await.unwrap(), b"after");
 }
 
+/// Ends the SSH server; its port then drops every connection (Windows takes ~2 s to refuse a closed port).
+async fn stop_server(port: u16, accept: tokio::task::JoinHandle<()>) {
+    accept.abort();
+    let _ = accept.await;
+    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await.unwrap();
+    tokio::spawn(async move { while listener.accept().await.is_ok() {} });
+}
+
 #[tokio::test]
 async fn gives_up_after_the_last_backoff_and_does_not_hang() {
     let (ssh_port, clients, accept) = spawn_killable_ssh_server(ed25519_key(3)).await;
@@ -236,7 +244,7 @@ async fn gives_up_after_the_last_backoff_and_does_not_hang() {
     let tunnel = open_with_backoff(&password_cfg(ssh_port), "127.0.0.1", echo_port, &kh, backoff).await.unwrap();
 
     // The SSH server is gone for good.
-    accept.abort();
+    stop_server(ssh_port, accept).await;
     for h in lock(&clients).drain(..) {
         h.abort();
     }
@@ -256,7 +264,7 @@ async fn concurrent_connections_during_a_failed_reopen_share_one_cycle() {
     let backoff = vec![Duration::from_millis(100), Duration::from_millis(200), Duration::from_millis(400)];
     let tunnel = open_with_backoff(&password_cfg(ssh_port), "127.0.0.1", echo_port, &kh, backoff).await.unwrap();
 
-    accept.abort();
+    stop_server(ssh_port, accept).await;
     for h in lock(&clients).drain(..) {
         h.abort();
     }

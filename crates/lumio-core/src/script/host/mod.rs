@@ -2,6 +2,8 @@
 pub mod admin;
 pub mod read;
 pub mod write;
+#[cfg(test)]
+mod prelude_safety_tests;
 
 use crate::script::cursors::CursorStore;
 use crate::script::engine::{OutputSink, SnippetLoader};
@@ -18,6 +20,9 @@ use tokio::runtime::Handle;
 // ── with_interrupt ────────────────────────────────────────────────────────────
 
 /// Race a driver future against the cancel flag and a deadline, polling every 50ms since the future itself isn't pollable for cancellation.
+const CANCELLED: &str = "Operation cancelled";
+const TIMED_OUT: &str = "Operation timed out";
+
 pub(crate) async fn with_interrupt<T>(
     cancel: Arc<AtomicBool>,
     deadline: Instant,
@@ -29,10 +34,10 @@ pub(crate) async fn with_interrupt<T>(
             r = &mut fut => return r,
             _ = tokio::time::sleep(Duration::from_millis(50)) => {
                 if cancel.load(Ordering::Relaxed) {
-                    return Err(crate::error::AppError::Query("Operation cancelled".into()));
+                    return Err(crate::error::AppError::Query(CANCELLED.into()));
                 }
                 if Instant::now() >= deadline {
-                    return Err(crate::error::AppError::Query("Operation timed out".into()));
+                    return Err(crate::error::AppError::Query(TIMED_OUT.into()));
                 }
             }
         }
@@ -111,6 +116,40 @@ pub struct HostCtx {
 }
 
 impl HostCtx {
+    /// Races one driver call against Stop and the run's deadline; refuses to start it once either has passed.
+    pub(crate) async fn interruptible<T>(
+        &self,
+        fut: impl std::future::Future<Output = Result<T, crate::error::AppError>>,
+    ) -> Result<T, crate::error::AppError> {
+        if self.interrupted() {
+            return with_interrupt(self.cancel.clone(), self.deadline, std::future::pending()).await;
+        }
+        with_interrupt(self.cancel.clone(), self.deadline, fut).await
+    }
+
+    /// [`Self::interruptible`] for a write: when it is given up, the server may still finish it.
+    pub(crate) async fn interruptible_write<T>(
+        &self,
+        fut: impl std::future::Future<Output = Result<T, crate::error::AppError>>,
+    ) -> Result<T, crate::error::AppError> {
+        let started = !self.interrupted();
+        self.interruptible(fut).await.map_err(|e| match e {
+            crate::error::AppError::Query(m) if started && self.interrupted() && (m == CANCELLED || m == TIMED_OUT) => {
+                crate::error::AppError::Query(format!("{m}. The server may still finish this write: check the data before running it again."))
+            }
+            e => e,
+        })
+    }
+
+    /// Time left for this run, as a `maxTimeMS` (0 would mean no limit).
+    pub(crate) fn remaining_ms(&self) -> i64 {
+        self.deadline.saturating_duration_since(Instant::now()).as_millis().clamp(1, i32::MAX as u128) as i64
+    }
+
+    pub(crate) fn interrupted(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed) || Instant::now() >= self.deadline
+    }
+
     /// Records one console line (collected for the final outcome and streamed to the sink).
     fn emit(&self, entry: ConsoleEntry) {
         if let Some(sink) = &self.sink {
@@ -261,40 +300,89 @@ fn to_js_err<'js>(ctx: &Ctx<'js>, e: impl ToString) -> rquickjs::Error {
     Exception::throw_message(ctx, &e.to_string())
 }
 
-/// Shared tail of every `bind_*` host function: runs a DB future on this blocking thread, racing it against `h`'s cancel flag/deadline.
+/// Shared tail of every read-only `bind_*` host function: runs a DB future on this blocking thread, racing it against `h`'s cancel flag/deadline.
 fn run_blocking<'js, T>(
     h: HostCtx,
     ctx: &Ctx<'js>,
     fut: impl std::future::Future<Output = Result<T, crate::error::AppError>>,
 ) -> JsResult<T> {
-    let cancel = h.cancel.clone();
-    let deadline = h.deadline;
-    h.handle
-        .block_on(with_interrupt(cancel, deadline, fut))
-        .map_err(|e| to_js_err(ctx, e))
+    let raced = h.clone();
+    run_to_end(h, ctx, async move { raced.interruptible(fut).await })
 }
 
-// ── Write-command denylist ────────────────────────────────────────────────────
+/// Like `run_blocking` for functions that may write: `fut` always runs to its end, so its audit line
+/// survives Stop and the timeout. It must race its own driver calls through [`HostCtx::interruptible`].
+fn run_to_end<'js, T>(
+    h: HostCtx,
+    ctx: &Ctx<'js>,
+    fut: impl std::future::Future<Output = Result<T, crate::error::AppError>>,
+) -> JsResult<T> {
+    h.handle.block_on(fut).map_err(|e| to_js_err(ctx, e))
+}
 
-/// Top-level write/DDL command names (lowercased). Anything else is treated as a read/admin-read.
-const WRITE_COMMANDS: &[&str] = &[
-    "insert", "update", "delete", "findandmodify",
-    "drop", "dropdatabase", "create", "renamecollection",
-    "createindexes", "dropindexes", "collmod",
-    "createuser", "dropuser", "dropallusersfromdatabase", "updateuser",
-    "grantrolestouser", "revokerolesfromuser",
-    "createrole", "droprole", "dropallrolesfromdatabase", "updaterole",
-    "grantprivilegestorole", "revokeprivilegesfromrole",
-    "grantrolestorole", "revokerolesfromrole",
-    "createcollection", "createview", "createindex", "reindex",
+// ── Command classification ────────────────────────────────────────────────────
+
+/// What a raw command does, judged by its first key and the arguments that can turn a read into a write.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum CommandKind {
+    Read,
+    /// `rs.*` / `sh.*` / server settings: deliberately outside the data read-only lock, but audited.
+    ClusterAdmin,
+    /// Everything else, unknown commands included.
+    Write,
+}
+
+/// Commands that never change data (lowercased). A command missing here is refused on a read-only connection.
+const READ_COMMANDS: &[&str] = &[
+    "find", "count", "distinct", "getmore", "killcursors",
+    "listcollections", "listindexes", "listdatabases", "listcommands",
+    "dbstats", "collstats", "datasize", "dbhash", "top", "features",
+    "ping", "buildinfo", "hello", "ismaster", "isdbgrid", "whatsmyuri", "connectionstatus",
+    "serverstatus", "hostinfo", "getcmdlineopts", "connpoolstats", "lockinfo", "currentop",
+    "getlog", "getparameter", "getclusterparameter", "getdefaultrwconcern",
+    "usersinfo", "rolesinfo",
+    "replsetgetstatus", "replsetgetconfig",
+    "listshards", "balancerstatus", "balancercollectionstatus", "getshardmap", "getshardversion", "shardingstate",
+    "endsessions", "refreshsessions", "startsession",
 ];
 
-/// True if the command document's first key is a known write/DDL command (case-insensitive).
+const CLUSTER_ADMIN_COMMANDS: &[&str] = &[
+    "replsetinitiate", "replsetreconfig", "replsetstepdown", "replsetfreeze", "replsetsyncfrom",
+    "enablesharding", "shardcollection", "addshard", "removeshard", "addshardtozone", "removeshardfromzone",
+    "updatezonekeyrange", "movechunk", "split", "balancerstart", "balancerstop",
+    "killop", "setparameter", "profile",
+];
+
+pub(crate) fn command_kind(cmd: &Document) -> CommandKind {
+    use mongodb::bson::Bson;
+    let Some((first, value)) = cmd.iter().next() else { return CommandKind::Read };
+    let read_if = |yes: bool| if yes { CommandKind::Read } else { CommandKind::Write };
+    match first.to_ascii_lowercase().as_str() {
+        "aggregate" => read_if(match cmd.get("pipeline") {
+            Some(Bson::Array(stages)) => !stages
+                .iter()
+                .any(|s| s.as_document().is_some_and(|d| pipeline_writes(std::slice::from_ref(d)))),
+            _ => true, // the server rejects it
+        }),
+        "mapreduce" => read_if(cmd.get_document("out").is_ok_and(|o| o.len() == 1 && o.contains_key("inline"))),
+        // Explaining an update or delete does not run it; only a writing pipeline is refused.
+        "explain" => read_if(match value {
+            Bson::Document(inner) => {
+                !inner.keys().next().is_some_and(|k| k.eq_ignore_ascii_case("aggregate")) || command_kind(inner) == CommandKind::Read
+            }
+            _ => false,
+        }),
+        "validate" => read_if(!["repair", "fixMultikey"].iter().any(|k| cmd.contains_key(k) && cmd.get(k) != Some(&Bson::Boolean(false)))),
+        "profile" if matches!(value, Bson::Int32(-1) | Bson::Int64(-1)) => CommandKind::Read,
+        name if READ_COMMANDS.contains(&name) => CommandKind::Read,
+        name if CLUSTER_ADMIN_COMMANDS.contains(&name) => CommandKind::ClusterAdmin,
+        _ => CommandKind::Write,
+    }
+}
+
+/// True unless the command is a known read or cluster-admin command.
 pub(crate) fn is_write_command(cmd: &Document) -> bool {
-    cmd.keys()
-        .next()
-        .map(|k| WRITE_COMMANDS.contains(&k.to_ascii_lowercase().as_str()))
-        .unwrap_or(false)
+    command_kind(cmd) == CommandKind::Write
 }
 
 /// True if an aggregation pipeline writes to a collection: any `$out` or `$merge` stage (scanned defensively, though server rules require them last).
@@ -314,6 +402,7 @@ pub fn bind(ctx: &Ctx<'_>, host: HostCtx) -> JsResult<()> {
     admin::bind_run_command(ctx, host.clone())?;
     admin::bind_admin_command(ctx, host.clone())?;
     read::bind_list_collections(ctx, host.clone())?;
+    read::bind_cursor_command(ctx, host.clone())?;
     read::bind_cursor_fetch(ctx, host.clone())?;
     read::bind_cursor_close(ctx, host.clone())?;
     bind_load(ctx, host.clone())?;
@@ -468,6 +557,38 @@ mod write_guard_tests {
     }
 
     #[test]
+    fn commands_that_can_write_are_judged_by_their_arguments() {
+        let out = doc! { "aggregate": "c", "pipeline": [{ "$match": {} }, { "$out": "x" }], "cursor": {} };
+        let merge = doc! { "aggregate": "c", "pipeline": [{ "$merge": { "into": "x" } }], "cursor": {} };
+        for cmd in [
+            out.clone(), merge,
+            doc! { "explain": out },
+            doc! { "mapReduce": "c", "out": "x" },
+            doc! { "mapReduce": "c", "out": { "merge": "x" } },
+            doc! { "validate": "c", "repair": true },
+            doc! { "bulkWrite": 1, "ops": [] },
+        ] {
+            assert!(is_write_command(&cmd), "{cmd}");
+        }
+        for cmd in [
+            doc! { "aggregate": "c", "pipeline": [{ "$match": {} }], "cursor": {} },
+            doc! { "explain": { "delete": "c", "deletes": [] } },
+            doc! { "mapReduce": "c", "out": { "inline": 1 } },
+            doc! { "validate": "c", "full": true },
+            doc! { "profile": -1 },
+        ] {
+            assert_eq!(command_kind(&cmd), CommandKind::Read, "{cmd}");
+        }
+    }
+
+    #[test]
+    fn unknown_commands_count_as_writes() {
+        for k in ["compact", "createSearchIndexes", "cloneCollectionAsCapped", "someFutureCommand"] {
+            assert!(is_write_command(&doc! { k: 1 }), "{k}");
+        }
+    }
+
+    #[test]
     fn read_commands_are_allowed() {
         for k in ["find", "aggregate", "count", "distinct", "dbStats",
                   "collStats", "listCollections", "ping", "buildInfo", "serverStatus"] {
@@ -502,5 +623,43 @@ mod admin_command_tests {
     fn admin_write_command_is_gated() {
         // A write command sent via the admin channel must still be caught by the denylist.
         assert!(is_write_command(&doc! { "dropDatabase": 1 }));
+    }
+}
+
+#[cfg(test)]
+mod audit_on_stop_tests {
+    use super::*;
+    use crate::script::engine::{self, ScriptIo};
+
+    /// Runs `script` against an unreachable server until the 300 ms timeout; returns the audit file's text.
+    async fn audit_after_timeout(script: &str) -> String {
+        let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("lumiong_script_audit_{}_{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let log = crate::audit::AuditLog::new(dir.clone());
+        let audit = ScriptAudit { log, label: "l".into(), environment: "prod".into() };
+        let client = Client::with_uri_str("mongodb://127.0.0.1:1/?serverSelectionTimeoutMS=20000").await.unwrap();
+        let (handle, script) = (Handle::current(), script.to_string());
+        let outcome = tokio::task::spawn_blocking(move || {
+            engine::run(client, handle, "d".into(), script, 300, 10, false, Arc::new(AtomicBool::new(false)), Some(audit), ScriptIo::default())
+        })
+        .await
+        .unwrap();
+        assert!(outcome.error.is_some());
+        let text = std::fs::read_dir(&dir).unwrap().map(|f| std::fs::read_to_string(f.unwrap().path()).unwrap()).collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        text
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_write_cut_off_by_the_timeout_is_still_audited() {
+        for (script, op) in [
+            ("db.c.deleteMany({})", "deleteMany"),
+            ("db.c.drop()", "runCommand:drop"),
+            ("db.c.aggregate([{$out: 'x'}]).toArray()", "aggregate:$out"),
+        ] {
+            let text = audit_after_timeout(script).await;
+            assert!(text.contains(op), "{script} left no audit line: {text:?}");
+        }
     }
 }

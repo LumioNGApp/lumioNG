@@ -1,4 +1,4 @@
-use super::{summarize_import, ExportProgress, ImportResult, InsertMode, PROGRESS_BATCH};
+use super::{ExportProgress, ImportResult, InsertMode, Tally, PROGRESS_BATCH};
 use crate::bson_import::count_bson_docs_streaming;
 use crate::core::{Channel, State};
 use crate::error::AppError;
@@ -7,109 +7,74 @@ use crate::state::AppState;
 use futures::stream::{self, StreamExt};
 use mongodb::bson::Document;
 use mongodb::error::ErrorKind;
+use std::sync::atomic::{AtomicBool, Ordering};
 use tokio::sync::mpsc;
 
-/// Folds an unordered `insert_many`'s write errors into `inserted`/`errors`, remapping each batch-local index to `raw_idx[index]`.
-pub(crate) fn apply_unordered_write_errors(
-    write_errors: &[mongodb::error::IndexedWriteError],
-    raw_idx: &[usize],
-    batch_len: u64,
-    inserted: &mut u64,
-    errors: &mut Vec<String>,
-) {
+/// Folds an unordered `insert_many`'s write errors into `t`, remapping each batch-local index to `raw_idx[index]`.
+pub(crate) fn apply_unordered_write_errors(write_errors: &[mongodb::error::IndexedWriteError], raw_idx: &[usize], batch_len: u64, t: &mut Tally) {
     for w in write_errors {
         let raw = raw_idx.get(w.index).copied().unwrap_or(w.index);
-        errors.push(format!("doc#{raw}: {}", w.message));
+        t.fail(format!("doc#{raw}: {}", w.message));
     }
-    *inserted += batch_len.saturating_sub(write_errors.len() as u64);
+    t.inserted += batch_len.saturating_sub(write_errors.len() as u64);
 }
 
 /// Folds an ordered `insert_many`'s single write error: only documents strictly before `write_error.index` actually landed.
-pub(crate) fn apply_ordered_write_error(
-    write_error: &mongodb::error::IndexedWriteError,
-    raw_idx: &[usize],
-    inserted: &mut u64,
-    errors: &mut Vec<String>,
-) {
-    *inserted += write_error.index as u64;
+pub(crate) fn apply_ordered_write_error(write_error: &mongodb::error::IndexedWriteError, raw_idx: &[usize], t: &mut Tally) {
+    t.inserted += write_error.index as u64;
     let raw = raw_idx.get(write_error.index).copied().unwrap_or(write_error.index);
-    errors.push(format!("doc#{raw}: {}", write_error.message));
+    t.fail(format!("doc#{raw}: {}", write_error.message));
 }
 
 /// Inserts one already-parsed batch under `mode`; returns `true` if the caller should stop pulling further batches (`StopOnFirstError` only).
-pub(crate) async fn insert_batch(
-    collection: &mongodb::Collection<Document>,
-    batch: Vec<Document>,
-    raw_idx: &[usize],
-    mode: InsertMode,
-    inserted: &mut u64,
-    errors: &mut Vec<String>,
-) -> bool {
+pub(crate) async fn insert_batch(collection: &mongodb::Collection<Document>, batch: Vec<Document>, raw_idx: &[usize], mode: InsertMode, t: &mut Tally) -> bool {
     match mode {
         InsertMode::SkipDuplicates => {
-            insert_many_unordered(collection, batch, raw_idx, inserted, errors).await;
+            insert_many(collection, batch, raw_idx, false, t).await;
             false
         }
-        InsertMode::StopOnFirstError => {
-            insert_many_ordered(collection, batch, raw_idx, inserted, errors).await
-        }
+        InsertMode::StopOnFirstError => insert_many(collection, batch, raw_idx, true, t).await,
         InsertMode::UpsertById => {
-            upsert_by_id(collection, batch, raw_idx, inserted, errors).await;
+            upsert_by_id(collection, batch, raw_idx, t).await;
             false
         }
     }
 }
 
-async fn insert_many_unordered(
-    collection: &mongodb::Collection<Document>,
-    batch: Vec<Document>,
-    raw_idx: &[usize],
-    inserted: &mut u64,
-    errors: &mut Vec<String>,
-) {
+/// Returns `true` if anything failed (an ordered import stops there).
+async fn insert_many(collection: &mongodb::Collection<Document>, batch: Vec<Document>, raw_idx: &[usize], ordered: bool, t: &mut Tally) -> bool {
     let batch_len = batch.len() as u64;
-    match collection.insert_many(batch).ordered(false).await {
-        Ok(res) => *inserted += res.inserted_ids.len() as u64,
-        Err(e) => match &*e.kind {
-            ErrorKind::InsertMany(ime) => match &ime.write_errors {
-                Some(we) => apply_unordered_write_errors(we, raw_idx, batch_len, inserted, errors),
-                None => errors.push(e.to_string()),
-            },
-            // Non-write errors are recorded, not propagated: the helper stays infallible like BSON import.
-            _ => errors.push(e.to_string()),
-        },
-    }
-}
-
-/// Returns `true` if a write error occurred (the caller should stop pulling further batches).
-async fn insert_many_ordered(
-    collection: &mongodb::Collection<Document>,
-    batch: Vec<Document>,
-    raw_idx: &[usize],
-    inserted: &mut u64,
-    errors: &mut Vec<String>,
-) -> bool {
-    match collection.insert_many(batch).ordered(true).await {
+    let e = match collection.insert_many(batch).ordered(ordered).await {
         Ok(res) => {
-            *inserted += res.inserted_ids.len() as u64;
-            false
+            t.inserted += res.inserted_ids.len() as u64;
+            return false;
         }
-        Err(e) => match &*e.kind {
-            ErrorKind::InsertMany(ime) => match ime.write_errors.as_deref() {
-                Some([first, ..]) => {
-                    apply_ordered_write_error(first, raw_idx, inserted, errors);
-                    true
-                }
-                _ => {
-                    errors.push(e.to_string());
-                    true
-                }
-            },
+        Err(e) => e,
+    };
+    match &*e.kind {
+        ErrorKind::InsertMany(ime) => match ime.write_errors.as_deref() {
+            Some([first, ..]) if ordered => apply_ordered_write_error(first, raw_idx, t),
+            Some(we) if !we.is_empty() => apply_unordered_write_errors(we, raw_idx, batch_len, t),
+            // Only a write concern error: the documents were written, just not confirmed by enough nodes.
             _ => {
-                errors.push(e.to_string());
-                true
+                t.inserted += batch_len;
+                t.note(e.to_string());
             }
         },
+        // The whole batch failed. Recorded, not propagated, so the counts so far are still reported.
+        _ => t.fail_many(batch_len, e.to_string()),
+    }
+    true
+}
+
+/// Text equal for `_id` values the server treats as equal (1, 1L and 1.0).
+fn id_key(id: &mongodb::bson::Bson) -> String {
+    use mongodb::bson::Bson;
+    match id {
+        Bson::Int32(n) => n.to_string(),
+        Bson::Int64(n) => n.to_string(),
+        Bson::Double(d) if d.fract() == 0.0 && d.abs() < 9e18 => (*d as i64).to_string(),
+        other => format!("{other:?}"),
     }
 }
 
@@ -120,10 +85,22 @@ async fn upsert_by_id(
     collection: &mongodb::Collection<Document>,
     batch: Vec<Document>,
     raw_idx: &[usize],
-    inserted: &mut u64,
-    errors: &mut Vec<String>,
+    t: &mut Tally,
 ) {
-    let mut results: Vec<(usize, Result<(), String>)> = stream::iter(batch.into_iter().zip(raw_idx.iter().copied()))
+    // The writes run side by side: of several documents with one _id only the last is sent.
+    let last: std::collections::HashMap<String, usize> = batch.iter().enumerate().filter_map(|(i, d)| Some((id_key(d.get("_id")?), i))).collect();
+    let superseded = |i: usize, d: &Document| d.get("_id").is_some_and(|id| last.get(&id_key(id)) != Some(&i));
+    let (batch, raw_idx): (Vec<Document>, Vec<usize>) = batch
+        .into_iter()
+        .zip(raw_idx.iter().copied())
+        .enumerate()
+        .filter_map(|(i, (d, raw))| {
+            let drop = superseded(i, &d);
+            t.inserted += u64::from(drop);
+            (!drop).then_some((d, raw))
+        })
+        .unzip();
+    let mut results: Vec<(usize, Result<(), String>)> = stream::iter(batch.into_iter().zip(raw_idx))
         .map(|(doc, raw)| {
             let collection = collection.clone();
             async move {
@@ -143,8 +120,8 @@ async fn upsert_by_id(
     results.sort_by_key(|(raw, _)| *raw);
     for (raw, r) in results {
         match r {
-            Ok(()) => *inserted += 1,
-            Err(e) => errors.push(format!("doc#{raw}: {e}")),
+            Ok(()) => t.inserted += 1,
+            Err(e) => t.fail(format!("doc#{raw}: {e}")),
         }
     }
 }
@@ -152,19 +129,22 @@ async fn upsert_by_id(
 /// One item from any JSON/JSONL/BSON import producer: parsed, or an unprefixed parse-error message.
 type ImportItem = Result<Document, String>;
 
-/// Drains `rx`, inserting each batch and reporting progress, until the channel closes or `insert_batch` signals stop.
+/// Drains `rx`, inserting each batch and reporting progress, until the channel closes, `cancel` is set or `insert_batch` signals stop.
 async fn consume_import_batches(
     mut rx: mpsc::Receiver<Result<Vec<ImportItem>, AppError>>,
     collection: &mongodb::Collection<Document>,
     insert_mode: InsertMode,
     total: u64,
+    cancel: &AtomicBool,
     on_progress: &Channel<ExportProgress>,
 ) -> Result<ImportResult, AppError> {
-    let mut inserted: u64 = 0;
-    let mut errors: Vec<String> = Vec::new();
+    let mut tally = Tally::default();
     let mut done: u64 = 0;
 
     while let Some(chunk) = rx.recv().await {
+        if cancel.load(Ordering::Relaxed) {
+            break; // the documents already written stay and are reported
+        }
         let items = chunk?;
         let batch_len = items.len();
         let raw_start = done as usize;
@@ -176,12 +156,12 @@ async fn consume_import_batches(
                     docs.push(d);
                     raw_idx.push(raw_start + i);
                 }
-                Err(e) => errors.push(format!("doc#{}: {e}", raw_start + i)),
+                Err(e) => tally.fail(format!("doc#{}: {e}", raw_start + i)),
             }
         }
         let mut stop = false;
         if !docs.is_empty() {
-            stop = insert_batch(collection, docs, &raw_idx, insert_mode, &mut inserted, &mut errors).await;
+            stop = insert_batch(collection, docs, &raw_idx, insert_mode, &mut tally).await;
         }
         done += batch_len as u64;
         let _ = on_progress.send(ExportProgress { done, total: Some(total) });
@@ -189,7 +169,7 @@ async fn consume_import_batches(
             break;
         }
     }
-    Ok(summarize_import(inserted, errors))
+    Ok(tally.into_result())
 }
 
 /// Drives a per-document producer on a blocking thread, batching `PROGRESS_BATCH` items at a time
@@ -234,8 +214,7 @@ fn spawn_jsonl_producer(path: String) -> mpsc::Receiver<Result<Vec<ImportItem>, 
         let it = match &mut lines {
             Some(it) => it,
             None => {
-                let file = std::fs::File::open(&path).map_err(AppError::io)?;
-                lines.insert(std::io::BufReader::new(file).lines())
+                lines.insert(crate::text_file::open_text(&path)?.lines())
             }
         };
         loop {
@@ -260,8 +239,7 @@ fn spawn_json_array_producer(path: String) -> mpsc::Receiver<Result<Vec<ImportIt
         let it = match &mut elements {
             Some(it) => it,
             None => {
-                let file = std::fs::File::open(&path).map_err(AppError::io)?;
-                let reader = std::io::BufReader::new(file);
+                let reader = crate::text_file::open_text(&path)?;
                 let reader = crate::json_stream::ArrayElementReader::new(reader).map_err(AppError::Parse)?;
                 elements.insert(reader)
             }
@@ -307,14 +285,14 @@ pub async fn import_documents(
     state: State<'_, AppState>,
 ) -> Result<ImportResult, AppError> {
     state.ensure_writable(&session_id).await?;
+    let cancel = crate::state::run_cancel();
 
     state
         .audited(&session_id, crate::audit::SOURCE_IMPORT, "import_documents", &format!("{db}.{coll}"), None, |r: &ImportResult| Some(r.inserted), async {
         let count_path = path.clone();
         let (is_array, total) = tokio::task::spawn_blocking(move || -> Result<(bool, u64), AppError> {
             let is_array = detect_json_array(&count_path)?;
-            let file = std::fs::File::open(&count_path).map_err(AppError::io)?;
-            let reader = std::io::BufReader::new(file);
+            let reader = crate::text_file::open_text(&count_path)?;
             let total = if is_array {
                 crate::json_stream::count_array_elements(reader).map_err(AppError::Parse)?
             } else {
@@ -333,7 +311,7 @@ pub async fn import_documents(
         } else {
             spawn_jsonl_producer(path)
         };
-        consume_import_batches(rx, &collection, insert_mode, total, &on_progress).await
+        consume_import_batches(rx, &collection, insert_mode, total, &cancel, &on_progress).await
         })
         .await
 }
@@ -348,6 +326,7 @@ pub async fn import_bson(
     state: State<'_, AppState>,
 ) -> Result<ImportResult, AppError> {
     state.ensure_writable(&session_id).await?;
+    let cancel = crate::state::run_cancel();
 
     state
         .audited(&session_id, crate::audit::SOURCE_IMPORT, "import_bson", &format!("{db}.{coll}"), None, |r: &ImportResult| Some(r.inserted), async {
@@ -363,7 +342,7 @@ pub async fn import_bson(
         let collection = client.database(&db).collection::<Document>(&coll);
 
         let rx = spawn_bson_producer(path, total);
-        consume_import_batches(rx, &collection, insert_mode, total, &on_progress).await
+        consume_import_batches(rx, &collection, insert_mode, total, &cancel, &on_progress).await
         })
         .await
 }

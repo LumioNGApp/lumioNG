@@ -47,11 +47,6 @@ fn account(id: u32) -> String {
     format!("connection-{id}")
 }
 
-/// Runs one store call; any error other than "no such credential" latches `FAILED`.
-fn guarded<T: Send>(id: u32, call: impl FnOnce(&keyring::Entry) -> keyring::Result<T> + Send) -> Result<Option<T>, String> {
-    guarded_account(&account(id), call)
-}
-
 /// Runs a blocking store call off any tokio runtime thread. The Linux Secret Service backend (zbus)
 /// blocks on its own tokio runtime, which panics on a runtime thread ("Cannot start a runtime from
 /// within a runtime"); services call the store from async tasks.
@@ -70,10 +65,94 @@ fn guarded_account<T: Send>(account: &str, call: impl FnOnce(&keyring::Entry) ->
         Ok(v) => Ok(Some(v)),
         Err(keyring::Error::NoEntry) => Ok(None),
         Err(e) => {
-            FAILED.store(true, Ordering::Relaxed);
+            // A value the store refuses says nothing about the other credentials.
+            if !matches!(e, keyring::Error::TooLong(..) | keyring::Error::Invalid(..) | keyring::Error::BadEncoding(_) | keyring::Error::BadDataFormat(..) | keyring::Error::Ambiguous(_)) {
+                FAILED.store(true, Ordering::Relaxed);
+            }
             Err(e.to_string())
         }
     })
+}
+
+/// Raw credentials by account name.
+trait Entries {
+    fn get(&self, account: &str) -> Result<Option<String>, String>;
+    fn set(&self, account: &str, value: &str) -> Result<(), String>;
+    fn delete(&self, account: &str) -> Result<(), String>;
+}
+
+struct OsEntries;
+
+impl Entries for OsEntries {
+    fn get(&self, account: &str) -> Result<Option<String>, String> {
+        guarded_account(account, |e| e.get_password())
+    }
+    fn set(&self, account: &str, value: &str) -> Result<(), String> {
+        guarded_account(account, |e| e.set_password(value)).map(|_| ())
+    }
+    fn delete(&self, account: &str) -> Result<(), String> {
+        guarded_account(account, |e| e.delete_credential()).map(|_| ())
+    }
+}
+
+/// Longest value one credential takes, in UTF-16 units: Windows allows 2560 bytes.
+const MAX_UNITS: usize = if cfg!(windows) { 1200 } else { usize::MAX };
+/// A longer value is stored in parts; its own credential then holds `<mark><tag>:<count>`.
+const PARTS_MARK: &str = "lumiong-parts:";
+
+fn part_accounts(account: &str, head: &str) -> Vec<String> {
+    let parsed = head.strip_prefix(PARTS_MARK).and_then(|r| r.split_once(':')).and_then(|(tag, n)| Some((tag, n.parse::<usize>().ok()?)));
+    parsed.map_or_else(Vec::new, |(tag, n)| (0..n.min(1000)).map(|i| format!("{account}#{tag}-{i}")).collect())
+}
+
+fn read_value(e: &dyn Entries, account: &str) -> Result<Option<String>, String> {
+    let Some(head) = e.get(account)? else { return Ok(None) };
+    let parts = part_accounts(account, &head);
+    if parts.is_empty() {
+        return Ok(Some(head));
+    }
+    parts.iter().map(|p| e.get(p)?.ok_or_else(|| "a part of the stored secret is missing".to_string())).collect::<Result<String, _>>().map(Some)
+}
+
+/// The parts are written first and the old ones removed last, so the value is whole at every step.
+fn write_value(e: &dyn Entries, account: &str, value: &str, max_units: usize) -> Result<(), String> {
+    let mut old = e.get(account).ok().flatten().map(|head| part_accounts(account, &head)).unwrap_or_default();
+    if value.encode_utf16().count() <= max_units {
+        e.set(account, value)?;
+    } else {
+        let mut parts = vec![String::new()];
+        let mut units = 0;
+        for c in value.chars() {
+            if units + c.len_utf16() > max_units {
+                parts.push(String::new());
+                units = 0;
+            }
+            units += c.len_utf16();
+            if let Some(p) = parts.last_mut() {
+                p.push(c);
+            }
+        }
+        let head = format!("{PARTS_MARK}{:x}:{}", crate::util::now_ms(), parts.len());
+        let names = part_accounts(account, &head);
+        for (name, part) in names.iter().zip(&parts) {
+            e.set(name, part)?;
+        }
+        e.set(account, &head)?;
+        old.retain(|o| !names.contains(o));
+    }
+    for p in old {
+        let _ = e.delete(&p);
+    }
+    Ok(())
+}
+
+fn delete_value(e: &dyn Entries, account: &str) -> Result<(), String> {
+    let parts = e.get(account).ok().flatten().map(|head| part_accounts(account, &head)).unwrap_or_default();
+    e.delete(account)?;
+    for p in parts {
+        let _ = e.delete(&p);
+    }
+    Ok(())
 }
 
 impl SecretStore for OsKeychain {
@@ -81,13 +160,13 @@ impl SecretStore for OsKeychain {
         !FAILED.load(Ordering::Relaxed) && off_runtime(|| keyring::Entry::store_status().is_ok())
     }
     fn get(&self, id: u32) -> Result<Option<String>, String> {
-        guarded(id, |e| e.get_password())
+        read_value(&OsEntries, &account(id))
     }
     fn set(&self, id: u32, value: &str) -> Result<(), String> {
-        guarded(id, |e| e.set_password(value)).map(|_| ())
+        write_value(&OsEntries, &account(id), value, MAX_UNITS)
     }
     fn delete(&self, id: u32) -> Result<(), String> {
-        guarded(id, |e| e.delete_credential()).map(|_| ())
+        delete_value(&OsEntries, &account(id))
     }
 }
 
@@ -105,13 +184,13 @@ fn token_account(id: u32) -> String {
 
 impl TokenStore for OsKeychain {
     fn token_get(&self, id: u32) -> Result<Option<String>, String> {
-        guarded_account(&token_account(id), |e| e.get_password())
+        read_value(&OsEntries, &token_account(id))
     }
     fn token_set(&self, id: u32, value: &str) -> Result<(), String> {
-        guarded_account(&token_account(id), |e| e.set_password(value)).map(|_| ())
+        write_value(&OsEntries, &token_account(id), value, MAX_UNITS)
     }
     fn token_delete(&self, id: u32) -> Result<(), String> {
-        guarded_account(&token_account(id), |e| e.delete_credential()).map(|_| ())
+        delete_value(&OsEntries, &token_account(id))
     }
 }
 
@@ -177,6 +256,14 @@ pub fn fill(list: &mut [SavedConnection], store: &dyn SecretStore) -> Locked {
 /// Whether some connection still has secrets in the file that the store could take.
 pub fn needs_migration(list: &[SavedConnection], store: &dyn SecretStore) -> bool {
     list.iter().any(|c| !c.secrets_in_keychain && !Secrets::of(c).is_empty()) && store.available()
+}
+
+/// Whether `file` (from [`sync`]) still shows a secret that is new or changed since `before`.
+pub fn refused(before: &[SavedConnection], file: &[SavedConnection]) -> bool {
+    file.iter().any(|c| {
+        let s = Secrets::of(c);
+        !s.is_empty() && before.iter().find(|b| b.id == c.id).is_none_or(|b| Secrets::of(b) != s)
+    })
 }
 
 /// Brings the store in line with `after` (the full list, secrets included) given `before` (as

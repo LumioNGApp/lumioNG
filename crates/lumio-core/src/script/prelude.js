@@ -23,57 +23,208 @@ var __BYTE_CAP = 48 * 1024 * 1024;
 
 // ── BSON constructors ─────────────────────────────────────────────────────────
 // Each returns a plain object with toJSON() that emits Canonical Extended JSON,
-// so JSON.stringify(filter) on user-supplied values produces valid ExtJSON for the host.
+// which __stringify sends to the host.
 
 function ObjectId(hex) {
   if (hex === undefined) {
     // Generate a random 24-hex string as a placeholder (not real OID generation)
     hex = Array.from({ length: 24 }, () => Math.floor(Math.random() * 16).toString(16)).join("");
   }
-  return {
-    $oid: hex,
-    toJSON() { return { $oid: hex }; },
-    toString() { return 'ObjectId("' + hex + '")'; },
-    equals(other) { return other && other.$oid === hex; },
-  };
+  const o = Object.create(ObjectId.prototype);
+  o.$oid = hex && hex.$oid ? hex.$oid : hex;
+  return o;
 }
+ObjectId.prototype.toJSON = function () { return { $oid: this.$oid }; };
+ObjectId.prototype.toString = function () { return this.$oid; };
+ObjectId.prototype.toHexString = ObjectId.prototype.toString;
+ObjectId.prototype.equals = function (other) { return !!other && other.$oid === this.$oid; };
 
 function NumberInt(v) {
-  const n = String(Math.trunc(Number(v)));
-  return {
-    toJSON() { return { $numberInt: n }; },
-    valueOf() { return parseInt(n, 10); },
-    toString() { return "NumberInt(" + n + ")"; },
-  };
+  const o = Object.create(NumberInt.prototype);
+  o.$numberInt = String(Math.trunc(Number(v)));
+  return o;
 }
+NumberInt.prototype.toJSON = function () { return { $numberInt: this.$numberInt }; };
+NumberInt.prototype.valueOf = function () { return parseInt(this.$numberInt, 10); };
+NumberInt.prototype.toString = function () { return this.$numberInt; };
+NumberInt.prototype.toNumber = NumberInt.prototype.valueOf;
 
 function NumberLong(v) {
-  const n = typeof v === "bigint" ? v.toString() : String(v);
-  return {
-    toJSON() { return { $numberLong: n }; },
-    valueOf() { return Number(n); },
-    toString() { return "NumberLong(" + n + ")"; },
-  };
+  const o = Object.create(NumberLong.prototype);
+  o.$numberLong = v && v.$numberLong !== undefined ? v.$numberLong : String(v);
+  return o;
 }
+NumberLong.prototype.toJSON = function () { return { $numberLong: this.$numberLong }; };
+NumberLong.prototype.valueOf = function () { return Number(this.$numberLong); };
+NumberLong.prototype.toString = function () { return this.$numberLong; };
+NumberLong.prototype.toNumber = NumberLong.prototype.valueOf;
 
 function NumberDecimal(v) {
-  const s = String(v);
-  return {
-    toJSON() { return { $numberDecimal: s }; },
-    toString() { return "NumberDecimal(" + s + ")"; },
-  };
+  const o = Object.create(NumberDecimal.prototype);
+  o.$numberDecimal = v && v.$numberDecimal !== undefined ? v.$numberDecimal : String(v);
+  return o;
+}
+NumberDecimal.prototype.toJSON = function () { return { $numberDecimal: this.$numberDecimal }; };
+NumberDecimal.prototype.valueOf = function () { return Number(this.$numberDecimal); };
+NumberDecimal.prototype.toString = function () { return this.$numberDecimal; };
+NumberDecimal.prototype.toNumber = NumberDecimal.prototype.valueOf;
+
+// A real Date, as in mongosh; __stringify sends it as { "$date": { "$numberLong": "<epoch_ms>" } }.
+// A time without a zone is UTC, as in mongosh (JS reads it as local time).
+function ISODate(s) {
+  if (typeof s === "string") {
+    s = s.trim().replace(/^(\d{4}-\d\d-\d\d) +(?=\d)/, "$1T");
+    if (/^\d{4}-\d\d-\d\dT[\d:.]+$/.test(s)) s += "Z";
+  }
+  const d = s ? new Date(s) : new Date();
+  if (isNaN(d.getTime())) throw new Error("ISODate(): invalid date " + s);
+  return d;
 }
 
-// ISODate: canonical form { "$date": { "$numberLong": "<epoch_ms>" } }
-// mongodb driver's Bson::try_from accepts both canonical and relaxed, but canonical is safest.
-function ISODate(s) {
-  const d = s ? new Date(s) : new Date();
-  return {
-    toJSON() { return { $date: { $numberLong: String(d.getTime()) } }; },
-    toString() { return d.toISOString(); },
-    getTime() { return d.getTime(); },
-    toISOString() { return d.toISOString(); },
+// ── Values crossing the host boundary ─────────────────────────────────────────
+// Every value sent to or read from the host goes through __stringify / __parse, never plain JSON:
+// JSON.stringify drops undefined (widening a filter) and turns Date, RegExp and NaN into other values.
+
+// Integral doubles read as plain numbers; their raw form is kept here per parent, so writing an
+// untouched field back does not turn a double into an int.
+var __rawDoubles = new WeakMap();
+
+function __scalar(key, v) {
+  switch (key) {
+    case "$numberInt": return Number(v.$numberInt);
+    case "$numberDouble": return Number(v.$numberDouble);
+    case "$numberLong": return NumberLong(v);
+    case "$numberDecimal": return NumberDecimal(v);
+    case "$oid": return ObjectId(v.$oid);
+    case "$date": {
+      const raw = v.$date;
+      const d = new Date(raw && raw.$numberLong !== undefined ? Number(raw.$numberLong) : raw);
+      return isNaN(d.getTime()) ? v : d; // beyond JS's date range: keep the raw value
+    }
+    default: return v;
+  }
+}
+
+function __revive(v) {
+  if (v === null || typeof v !== "object") return v;
+  const keys = Object.keys(v);
+  if (keys.length === 1 && keys[0].charAt(0) === "$" && !Array.isArray(v)) {
+    const s = __scalar(keys[0], v);
+    if (s !== v) return s;
+  }
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const x = v[k];
+    if (x === null || typeof x !== "object" || k === "__proto__") continue;
+    const r = __revive(x);
+    if (r === x) continue;
+    v[k] = r;
+    if (x.$numberDouble !== undefined && Number.isInteger(r)) {
+      let raws = __rawDoubles.get(v);
+      if (!raws) { raws = new Map(); __rawDoubles.set(v, raws); }
+      raws.set(k, { value: r, text: x.$numberDouble });
+    }
+  }
+  return v;
+}
+
+function __parse(text) { return __revive(JSON.parse(text)); }
+
+// Canonical ExtJSON text of a script value. Functions throw, unless `lenient` (display only).
+function __stringify(v, lenient) { return __ser(v, !!lenient, 0); }
+
+function __ser(v, lenient, depth) {
+  if (v === undefined || v === null) return "null";
+  switch (typeof v) {
+    case "string": return JSON.stringify(v);
+    case "boolean": return String(v);
+    case "bigint": return '{"$numberLong":"' + v + '"}';
+    case "number":
+      if (!isFinite(v)) return '{"$numberDouble":"' + v + '"}';
+      return Object.is(v, -0) ? '{"$numberDouble":"-0.0"}' : String(v);
+    case "function":
+    case "symbol":
+      if (lenient) return "null";
+      throw new Error("A " + typeof v + " cannot be sent to MongoDB");
+  }
+  if (depth > 200) throw new Error("Value is circular or nested too deeply");
+  if (v instanceof Date) {
+    if (isNaN(v.getTime())) {
+      if (lenient) return "null";
+      throw new Error("Invalid Date cannot be sent to MongoDB");
+    }
+    return '{"$date":{"$numberLong":"' + v.getTime() + '"}}';
+  }
+  if (v instanceof RegExp) {
+    const options = v.flags.replace(/[^imsu]/g, "");
+    return '{"$regularExpression":{"pattern":' + JSON.stringify(v.source) + ',"options":"' + options + '"}}';
+  }
+  if (v instanceof Number || v instanceof String || v instanceof Boolean) return __ser(v.valueOf(), lenient, depth);
+  if (typeof v.toJSON === "function") return __ser(v.toJSON(), lenient, depth + 1);
+  const raws = __rawDoubles.get(v);
+  const one = function (k) {
+    const x = v[k];
+    const raw = raws && raws.get(k);
+    if (raw && Object.is(raw.value, x)) return '{"$numberDouble":' + JSON.stringify(raw.text) + "}";
+    return __ser(x, lenient, depth + 1);
   };
+  const parts = [];
+  if (Array.isArray(v)) {
+    for (let i = 0; i < v.length; i++) parts.push(one(String(i)));
+    return "[" + parts.join(",") + "]";
+  }
+  const keys = Object.keys(v);
+  for (let i = 0; i < keys.length; i++) {
+    if (lenient && typeof v[keys[i]] === "function") continue;
+    parts.push(JSON.stringify(keys[i]) + ":" + one(keys[i]));
+  }
+  return "{" + parts.join(",") + "}";
+}
+
+// Saved scripts written when documents were raw ExtJSON read `d.n.$numberInt` / `d.t.$date.$numberLong`.
+["$numberInt", "$numberDouble"].forEach(function (k) {
+  Object.defineProperty(Number.prototype, k, { get() { return String(this); } });
+});
+Object.defineProperty(Date.prototype, "$date", { get() { return { $numberLong: String(this.getTime()) }; } });
+
+// Copy of an options object without its undefined entries (an option left undefined is not set).
+function _clean(o) {
+  const out = {};
+  Object.keys(o || {}).forEach(function (k) { if (o[k] !== undefined) out[k] = o[k]; });
+  return out;
+}
+
+// `opts` restricted to `allowed`; an option we would otherwise ignore silently throws instead.
+function _pick(opts, allowed, method) {
+  const out = _clean(opts);
+  Object.keys(out).forEach(function (k) {
+    if (allowed.indexOf(k) < 0) throw new Error(method + "(): option \"" + k + "\" is not supported in LumioNG");
+  });
+  return out;
+}
+
+// A write must name its target: a missing filter is almost always an undefined variable.
+function _filter(filter, method) {
+  if (filter === null || typeof filter !== "object" || Array.isArray(filter)) {
+    throw new Error(method + "() needs a filter document; pass {} to match every document");
+  }
+  return filter;
+}
+
+function _cmd(dbn, cmd) { return __parse(__runCommand(dbn, __stringify(_clean(cmd)))); }
+function _admin(cmd) { return __parse(__adminCommand(__stringify(_clean(cmd)))); }
+
+// Every row of an opened host reply ({handle, rows, exhausted}).
+function _rows(reply) {
+  const out = __revive(reply.rows);
+  let exhausted = reply.exhausted;
+  while (!exhausted) {
+    const b = JSON.parse(__cursorFetch(reply.handle, 1000));
+    const rows = __revive(b.rows);
+    for (let i = 0; i < rows.length; i++) out.push(rows[i]);
+    exhausted = b.exhausted;
+  }
+  return out;
 }
 
 // Pure-JS base64 encoder (btoa is not available in QuickJS / rquickjs).
@@ -101,19 +252,23 @@ function _num(v) {
   return Number(v);
 }
 
-// UUID: stored as $binary with subtype "04" (UUID subtype)
+// UUID: stored as $binary with subtype "04" (UUID subtype); a random v4 one without an argument.
 function UUID(hex) {
-  // Accept hex string with or without dashes; normalize to no-dashes lowercase
-  const clean = (hex || "").replace(/-/g, "").toLowerCase();
-  // Convert hex to base64
-  const bytes = [];
-  for (let i = 0; i < clean.length; i += 2) {
-    bytes.push(parseInt(clean.slice(i, i + 2), 16));
+  let bytes;
+  if (hex === undefined) {
+    bytes = Array.from({ length: 16 }, () => Math.floor(Math.random() * 256));
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  } else {
+    const clean = String(hex).replace(/-/g, "");
+    if (!/^[0-9a-fA-F]{32}$/.test(clean)) throw new Error("UUID(): invalid UUID " + hex);
+    bytes = clean.match(/../g).map((b) => parseInt(b, 16));
   }
+  const text = bytes.map((b) => b.toString(16).padStart(2, "0")).join("").replace(/^(.{8})(.{4})(.{4})(.{4})/, "$1-$2-$3-$4-");
   const b64 = _base64(bytes);
   return {
     toJSON() { return { $binary: { base64: b64, subType: "04" } }; },
-    toString() { return "UUID(" + hex + ")"; },
+    toString() { return text; },
   };
 }
 
@@ -153,7 +308,7 @@ function MaxKey() {
 
 // Wrap a __write ack (ExtJSON string) into a mongosh-style result object.
 function WriteResult(ackJson) {
-  var a = JSON.parse(ackJson);
+  var a = __parse(ackJson);
   return {
     acknowledged: true,
     insertedId: (a.insertedIds && a.insertedIds[0]) || null,
@@ -170,19 +325,57 @@ function BulkWriteResult(ackJson) { return WriteResult(ackJson); }
 
 // Send one op array to the host and wrap the ack.
 function _runWrite(dbn, c, ordered, ops) {
-  var ack = __write(dbn, c, JSON.stringify({ ordered: ordered, ops: ops }));
+  var ack = __write(dbn, c, __stringify({ ordered: ordered, ops: ops }));
   return WriteResult(ack);
+}
+
+var _COMMON_WRITE_OPTS = ["collation", "hint", "let", "comment", "writeConcern"];
+var _WRITE_OPTS = {
+  insertOne: ["comment", "writeConcern", "bypassDocumentValidation"],
+  insertMany: ["comment", "writeConcern", "bypassDocumentValidation"],
+  updateOne: _COMMON_WRITE_OPTS.concat(["upsert", "arrayFilters", "bypassDocumentValidation", "sort"]),
+  updateMany: _COMMON_WRITE_OPTS.concat(["upsert", "arrayFilters", "bypassDocumentValidation"]),
+  replaceOne: _COMMON_WRITE_OPTS.concat(["upsert", "bypassDocumentValidation", "sort"]),
+  deleteOne: _COMMON_WRITE_OPTS,
+  deleteMany: _COMMON_WRITE_OPTS,
+};
+
+// One filtered write op; `fields` holds its update / replacement.
+function _writeOp(op, filter, fields, opts) {
+  return Object.assign({ op: op, filter: _filter(filter, op) }, fields, { options: _pick(opts, _WRITE_OPTS[op], op) });
+}
+
+// Options of a whole batch: its order, and the ones each op gets unless it has its own.
+function _batch(opts, method, allowed) {
+  const common = _pick(opts, ["ordered"].concat(allowed), method);
+  const ordered = common.ordered !== false;
+  delete common.ordered;
+  return {
+    ordered: ordered,
+    apply(op) {
+      const own = {};
+      Object.keys(common).forEach(function (k) { if (_WRITE_OPTS[op.op].indexOf(k) >= 0) own[k] = common[k]; });
+      return Object.assign({}, op, { options: Object.assign(own, op.options) });
+    },
+  };
 }
 
 // ── Console / print ───────────────────────────────────────────────────────────
 
+function _show(x) {
+  if (typeof x === "string") return x;
+  if (x === undefined || typeof x === "function") return String(x);
+  if (x instanceof Date) return isNaN(x.getTime()) ? "Invalid Date" : x.toISOString();
+  return __stringify(x, true);
+}
+
 function print() {
   var args = Array.prototype.slice.call(arguments);
-  __print("log", args.map(function (x) { return typeof x === "string" ? x : JSON.stringify(x); }).join(" "));
+  __print("log", args.map(_show).join(" "));
 }
 
 function printjson(x) {
-  __print("log", JSON.stringify(x, null, 2));
+  __print("log", x === undefined ? "undefined" : JSON.stringify(JSON.parse(__stringify(x, true)), null, 2));
 }
 
 var console = {
@@ -190,7 +383,7 @@ var console = {
   warn: print,
   error: function () {
     var args = Array.prototype.slice.call(arguments);
-    __print("error", args.map(String).join(" "));
+    __print("error", args.map(function (x) { return x instanceof Error ? String(x) : _show(x); }).join(" "));
   },
   info: print,
 };
@@ -270,6 +463,7 @@ class Cursor {
     this._noId = !!(this._o.projection && this._o.projection._id === 0);
     // look-ahead buffer for hasNext/next
     this._buf = null;     // null = not opened yet; array when open
+    this._pos = 0;        // next unread row of _buf
     this._bufBytes = 0;   // byte size of the batch buffered into _buf
     this._handle = null;
     this._exhausted = false;
@@ -277,17 +471,31 @@ class Cursor {
     return __guardUnknown(this, "db." + coll + ".find()");
   }
 
-  sort(s)       { this._o.sort = s; return this; }
-  limit(n)      { this._o.limit = n; return this; }
-  skip(n)       { this._o.skip = n; return this; }
-  hint(h)       { this._o.hint = h; return this; }
-  maxTimeMS(ms) { this._o.maxTimeMS = ms; return this; }
+  _set(key, value) {
+    if (value === undefined || value === null) delete this._o[key];
+    else this._o[key] = value;
+    return this;
+  }
+
+  // Counts reach the host as plain integers, whatever wrapper the script used.
+  _setInt(key, value) {
+    if (value === undefined || value === null) return this._set(key, value);
+    const n = _num(value);
+    if (!Number.isInteger(n)) throw new Error(key + "() needs a whole number");
+    return this._set(key, n);
+  }
+
+  sort(s)       { return this._set("sort", s); }
+  limit(n)      { return this._setInt("limit", n); }
+  skip(n)       { return this._setInt("skip", n); }
+  hint(h)       { return this._set("hint", h); }
+  maxTimeMS(ms) { return this._setInt("maxTimeMS", ms); }
   // No-op: mongosh script compatibility only. The Grid/Tree result views are already formatted,
   // so there is nothing for this to toggle on the display side (Rust stays display-agnostic).
   pretty()      { return this; }
 
   projection(p) {
-    this._o.projection = p;
+    this._set("projection", p);
     if (p && p._id === 0) this._noId = true;
     return this;
   }
@@ -295,102 +503,95 @@ class Cursor {
   // .map() materializes immediately and returns a plain array (sets _pure = false).
   map(fn) {
     this._pure = false;
-    return this.toArray().map(fn);
+    const out = [];
+    this.forEach(function (d) { out.push(fn(d)); });
+    return out;
   }
 
-  // Open the host cursor and return the first batch response object.
+  // Open the host cursor and return the first batch response object (rows still raw ExtJSON).
   _open() {
     const fn = this._kind === "agg" ? __aggregate : __find;
-    const qJson = JSON.stringify(this._q);
-    const oJson = JSON.stringify(this._o);
-    return JSON.parse(fn(this._db, this._coll, qJson, oJson));
+    return JSON.parse(fn(this._db, this._coll, __stringify(this._q), __stringify(this._o)));
   }
 
-  // Materialize all rows into an array. Reuses a handle already opened by hasNext()/next()
-  // (look-ahead buffer) instead of re-running the query, which would leak the first handle.
-  // Stops draining once __CAP rows OR __BYTE_CAP bytes are collected (0 = unlimited), so
-  // neither an unbounded collection nor a handful of huge documents can exhaust the QuickJS heap.
-  toArray() {
-    let handle, out, exhausted, bytes;
-    if (this._buf !== null) {
-      // Opened lazily by hasNext()/next(): drain the existing handle, don't re-open.
-      out = this._buf.slice();
-      handle = this._handle;
-      exhausted = this._exhausted;
-      bytes = this._bufBytes;
-      this._buf = [];
-    } else {
-      const r0 = this._open();
-      handle = r0.handle;
-      out = r0.rows.slice();
-      exhausted = r0.exhausted;
-      bytes = r0.bytes || 0;
-    }
-    const cap = typeof __CAP !== "undefined" ? __CAP : 0;
-    const byteCap = typeof __BYTE_CAP !== "undefined" ? __BYTE_CAP : 0;
-    while (!exhausted && (cap === 0 || out.length < cap) && (byteCap === 0 || bytes < byteCap)) {
-      const b = JSON.parse(__cursorFetch(handle, 1000));
-      out.push.apply(out, b.rows);
+  // Drain up to `cap` rows and __BYTE_CAP bytes (0 = unlimited), reusing a handle already opened by
+  // hasNext()/next(). Sets _capped when it stopped early. Rows stay raw: callers revive them.
+  _drain(cap) {
+    this._ensureOpen();
+    const out = this._buf.slice(this._pos);
+    let bytes = this._bufBytes;
+    while (!this._exhausted && (cap === 0 || out.length < cap) && (__BYTE_CAP === 0 || bytes < __BYTE_CAP)) {
+      const b = JSON.parse(__cursorFetch(this._handle, 1000));
+      for (let i = 0; i < b.rows.length; i++) out.push(b.rows[i]);
       bytes += b.bytes || 0;
-      exhausted = b.exhausted;
+      this._exhausted = b.exhausted;
     }
-    this._capped = !exhausted;
-    if (handle != null) { try { __cursorClose(handle); } catch (_) {} }
+    this._capped = !this._exhausted;
+    this.close();
+    return out;
+  }
+
+  close() {
+    if (this._handle != null) { try { __cursorClose(this._handle); } catch (_) {} }
     this._handle = null;
     this._exhausted = true;
-    return out;
+    this._buf = [];
+    this._pos = 0;
+  }
+
+  // Every row: a script computing on the result must never see a silently shortened one, so a
+  // result too large for memory throws. Only __finalize applies the display cap.
+  toArray() {
+    const out = this._drain(0);
+    if (this._capped) {
+      throw new Error("toArray(): the result is too large to hold in memory. Use forEach() or for...of, or drop .toArray() to browse it page by page.");
+    }
+    return __revive(out);
   }
 
   // Iterate rows without loading all into memory at once.
   forEach(fn) {
-    const r0 = this._open();
-    const handle = r0.handle;
-    for (let i = 0; i < r0.rows.length; i++) fn(r0.rows[i]);
-    let exhausted = r0.exhausted;
-    while (!exhausted) {
-      const b = JSON.parse(__cursorFetch(handle, 1000));
-      for (let i = 0; i < b.rows.length; i++) fn(b.rows[i]);
-      exhausted = b.exhausted;
-    }
-    if (handle != null) { try { __cursorClose(handle); } catch (_) {} }
+    for (let i = 0; this.hasNext(); i++) fn(this.next(), i);
   }
 
-  [Symbol.iterator]() {
-    return this.toArray()[Symbol.iterator]();
+  *[Symbol.iterator]() {
+    try {
+      while (this.hasNext()) yield this.next();
+    } finally {
+      this.close();
+    }
   }
 
   // hasNext / next use a small look-ahead buffer (lazy open on first call).
   _ensureOpen() {
-    if (this._buf === null) {
-      const r = this._open();
-      this._handle = r.exhausted ? null : r.handle;
-      this._exhausted = r.exhausted;
-      this._buf = r.rows.slice();
-      this._bufBytes = r.bytes || 0;
-    }
+    if (this._buf === null) this._take(this._open());
+  }
+
+  _take(reply) {
+    if (reply.handle !== undefined) this._handle = reply.handle;
+    this._exhausted = reply.exhausted;
+    if (reply.exhausted) this._handle = null;
+    this._buf = reply.rows;
+    this._pos = 0;
+    this._bufBytes = reply.bytes || 0;
   }
 
   hasNext() {
     this._ensureOpen();
-    if (this._buf.length > 0) return true;
-    if (this._exhausted) return false;
-    // Fetch more
-    const r = JSON.parse(__cursorFetch(this._handle, 100));
-    this._buf = r.rows.slice();
-    this._bufBytes = r.bytes || 0;
-    this._exhausted = r.exhausted;
-    if (r.exhausted) this._handle = null;
-    return this._buf.length > 0;
+    while (this._pos >= this._buf.length && !this._exhausted) {
+      this._take(JSON.parse(__cursorFetch(this._handle, 1000)));
+    }
+    return this._pos < this._buf.length;
   }
 
   next() {
     if (!this.hasNext()) throw new Error("Cursor has no more documents");
-    return this._buf.shift();
+    return __revive(this._buf[this._pos++]);
   }
 
   count() {
     // convenience: run a count for the same query (find only)
-    const n = __count(this._db, this._coll, JSON.stringify(this._q || {}), "count");
+    const n = __count(this._db, this._coll, __stringify(this._q || {}), "count");
     return Number(JSON.parse(n).$numberLong);
   }
 
@@ -398,10 +599,10 @@ class Cursor {
 
   explain(verbosity) {
     var inner = this._kind === "agg"
-      ? { aggregate: this._coll, pipeline: this._q, cursor: {} }
+      ? Object.assign({ aggregate: this._coll, pipeline: this._q, cursor: {} }, this._o)
       : Object.assign({ find: this._coll, filter: this._q }, this._o);
     var cmd = { explain: inner, verbosity: verbosity || "queryPlanner" };
-    return JSON.parse(__runCommand(this._db, JSON.stringify(cmd)));
+    return _cmd(this._db, cmd);
   }
 }
 
@@ -409,59 +610,81 @@ class Cursor {
 
 function makeBulk(dbn, c, ordered) {
   var ops = [];
-  var pendingFilter = null;
   var api = {
     insert(doc) { ops.push({ op: "insertOne", document: doc }); return api; },
     find(filter) {
-      pendingFilter = filter || {};
+      _filter(filter, "bulk.find");
+      function push(op, fields, opts) { ops.push(_writeOp(op, filter, fields, opts)); return api; }
       return {
-        update(u)      { ops.push({ op: "updateMany", filter: pendingFilter, update: u, upsert: false }); return api; },
-        updateOne(u)   { ops.push({ op: "updateOne", filter: pendingFilter, update: u, upsert: false }); return api; },
-        replaceOne(r)  { ops.push({ op: "replaceOne", filter: pendingFilter, replacement: r, upsert: false }); return api; },
+        update(u)      { return push("updateMany", { update: u }); },
+        updateOne(u)   { return push("updateOne", { update: u }); },
+        replaceOne(r)  { return push("replaceOne", { replacement: r }); },
         upsert() {
           return {
-            update(u)     { ops.push({ op: "updateMany", filter: pendingFilter, update: u, upsert: true }); return api; },
-            updateOne(u)  { ops.push({ op: "updateOne", filter: pendingFilter, update: u, upsert: true }); return api; },
-            replaceOne(r) { ops.push({ op: "replaceOne", filter: pendingFilter, replacement: r, upsert: true }); return api; },
+            update(u)     { return push("updateMany", { update: u }, { upsert: true }); },
+            updateOne(u)  { return push("updateOne", { update: u }, { upsert: true }); },
+            replaceOne(r) { return push("replaceOne", { replacement: r }, { upsert: true }); },
           };
         },
-        delete()    { ops.push({ op: "deleteMany", filter: pendingFilter }); return api; },
-        remove()    { ops.push({ op: "deleteMany", filter: pendingFilter }); return api; },
-        deleteOne() { ops.push({ op: "deleteOne", filter: pendingFilter }); return api; },
-        removeOne() { ops.push({ op: "deleteOne", filter: pendingFilter }); return api; },
+        delete()    { return push("deleteMany"); },
+        remove()    { return push("deleteMany"); },
+        deleteOne() { return push("deleteOne"); },
+        removeOne() { return push("deleteOne"); },
       };
     },
     getOperations() { return ops.slice(); },
     toJSON() { return { ordered: ordered, ops: ops }; },
-    execute() { return _runWrite(dbn, c, ordered, ops); },
+    execute(writeConcern) {
+      const batch = _batch(writeConcern ? { writeConcern: writeConcern } : {}, "bulk.execute", ["writeConcern"]);
+      return _runWrite(dbn, c, ordered, ops.map(batch.apply));
+    },
   };
   return api;
+}
+
+function _indexName(keys) {
+  return Object.keys(keys).map(function (k) {
+    return k + "_" + (typeof keys[k] === "object" ? _num(keys[k]) : keys[k]);
+  }).join("_");
 }
 
 // ── Collection ────────────────────────────────────────────────────────────────
 
 function makeColl(dbn, c) {
   return __guardUnknown({
-    find(q, p) {
-      const opts = {};
+    find(q, p, options) {
+      const opts = _clean(options);
       if (p) { opts.projection = p; }
       return new Cursor(dbn, c, "find", q || {}, opts);
     },
 
-    findOne(q, p) {
-      const opts = { limit: 1 };
-      if (p) { opts.projection = p; }
-      const rows = new Cursor(dbn, c, "find", q || {}, opts).toArray();
+    findOne(q, p, options) {
+      const rows = this.find(q, p, options).limit(1).toArray();
       return rows.length > 0 ? rows[0] : null;
     },
 
-    aggregate(pipeline) {
-      return new Cursor(dbn, c, "agg", pipeline || [], {});
+    aggregate(pipeline, options) {
+      // mongosh also accepts the stages as separate arguments.
+      if (pipeline && !Array.isArray(pipeline)) {
+        return new Cursor(dbn, c, "agg", Array.prototype.slice.call(arguments), {});
+      }
+      return new Cursor(dbn, c, "agg", pipeline || [], _clean(options));
     },
 
-    countDocuments(q) {
-      const n = __count(dbn, c, JSON.stringify(q || {}), "count");
-      return Number(JSON.parse(n).$numberLong);
+    countDocuments(q, options) {
+      const opts = _clean(options);
+      if (Object.keys(opts).length === 0) {
+        const n = __count(dbn, c, __stringify(q || {}), "count");
+        return Number(JSON.parse(n).$numberLong);
+      }
+      const stages = [{ $match: q || {} }];
+      if (opts.skip) stages.push({ $skip: opts.skip });
+      if (opts.limit) stages.push({ $limit: opts.limit });
+      stages.push({ $count: "n" });
+      delete opts.skip;
+      delete opts.limit;
+      const rows = _rows(JSON.parse(__aggregate(dbn, c, __stringify(stages), __stringify(opts))));
+      return rows.length > 0 ? _num(rows[0].n) : 0;
     },
 
     estimatedDocumentCount() {
@@ -469,14 +692,18 @@ function makeColl(dbn, c) {
       return Number(JSON.parse(n).$numberLong);
     },
 
-    distinct(field, q) {
-      return JSON.parse(__distinct(dbn, c, field, JSON.stringify(q || {})));
+    distinct(field, q, options) {
+      const opts = _clean(options);
+      if (Object.keys(opts).length > 0) {
+        return _cmd(dbn, Object.assign({ distinct: c, key: field, query: q || {} }, opts)).values;
+      }
+      return __parse(__distinct(dbn, c, field, __stringify(q || {})));
     },
 
     // Convenience alias used in some mongosh scripts
     count(q) {
       const mode = q ? "count" : "estimated";
-      const n = __count(dbn, c, JSON.stringify(q || {}), mode);
+      const n = __count(dbn, c, __stringify(q || {}), mode);
       return Number(JSON.parse(n).$numberLong);
     },
 
@@ -484,158 +711,155 @@ function makeColl(dbn, c) {
     getFullName() { return dbn + "." + c; },
 
     // ── Write methods ──────────────────────────────────────────────────────
-    insertOne(doc)   { return _runWrite(dbn, c, true, [{ op: "insertOne", document: doc }]); },
-    insertMany(docs, opts) {
-      var ordered = !(opts && opts.ordered === false);
-      return _runWrite(dbn, c, ordered, [{ op: "insertMany", documents: docs }]);
+    insertOne(doc, opts) {
+      return _runWrite(dbn, c, true, [{ op: "insertOne", document: doc, options: _pick(opts, _WRITE_OPTS.insertOne, "insertOne") }]);
     },
-    insert(docOrDocs) {
+    insertMany(docs, opts) {
+      const batch = _batch(opts, "insertMany", _WRITE_OPTS.insertMany);
+      return _runWrite(dbn, c, batch.ordered, [batch.apply({ op: "insertMany", documents: docs })]);
+    },
+    insert(docOrDocs, opts) {
       return Array.isArray(docOrDocs)
-        ? this.insertMany(docOrDocs)
-        : this.insertOne(docOrDocs);
+        ? this.insertMany(docOrDocs, opts)
+        : this.insertOne(docOrDocs, opts);
     },
     updateOne(filter, update, opts) {
-      opts = opts || {};
-      return _runWrite(dbn, c, true, [{
-        op: "updateOne", filter: filter || {}, update: update,
-        upsert: !!opts.upsert, arrayFilters: opts.arrayFilters,
-      }]);
+      return _runWrite(dbn, c, true, [_writeOp("updateOne", filter, { update: update }, opts)]);
     },
     updateMany(filter, update, opts) {
-      opts = opts || {};
-      return _runWrite(dbn, c, true, [{
-        op: "updateMany", filter: filter || {}, update: update,
-        upsert: !!opts.upsert, arrayFilters: opts.arrayFilters,
-      }]);
+      return _runWrite(dbn, c, true, [_writeOp("updateMany", filter, { update: update }, opts)]);
     },
     update(filter, update, opts) {
-      opts = opts || {};
-      return opts.multi ? this.updateMany(filter, update, opts) : this.updateOne(filter, update, opts);
+      const rest = _clean(opts);
+      const multi = !!rest.multi;
+      delete rest.multi;
+      return multi ? this.updateMany(filter, update, rest) : this.updateOne(filter, update, rest);
     },
     replaceOne(filter, replacement, opts) {
-      opts = opts || {};
-      return _runWrite(dbn, c, true, [{
-        op: "replaceOne", filter: filter || {}, replacement: replacement, upsert: !!opts.upsert,
-      }]);
+      return _runWrite(dbn, c, true, [_writeOp("replaceOne", filter, { replacement: replacement }, opts)]);
     },
-    deleteOne(filter) { return _runWrite(dbn, c, true, [{ op: "deleteOne", filter: filter || {} }]); },
-    deleteMany(filter) { return _runWrite(dbn, c, true, [{ op: "deleteMany", filter: filter || {} }]); },
-    remove(filter, justOne) {
-      return justOne ? this.deleteOne(filter) : this.deleteMany(filter);
+    deleteOne(filter, opts) { return _runWrite(dbn, c, true, [_writeOp("deleteOne", filter, {}, opts)]); },
+    deleteMany(filter, opts) { return _runWrite(dbn, c, true, [_writeOp("deleteMany", filter, {}, opts)]); },
+    remove(filter, options) {
+      const rest = options !== null && typeof options === "object" ? _clean(options) : { justOne: !!options };
+      const one = !!rest.justOne;
+      delete rest.justOne;
+      return one ? this.deleteOne(filter, rest) : this.deleteMany(filter, rest);
     },
 
     bulkWrite(ops, opts) {
-      var ordered = !(opts && opts.ordered === false);
+      var batch = _batch(opts, "bulkWrite", ["writeConcern", "bypassDocumentValidation", "comment", "let"]);
       var mapped = ops.map(function (o) {
-        if (o.insertOne)  return { op: "insertOne", document: o.insertOne.document };
-        if (o.updateOne)  return { op: "updateOne", filter: o.updateOne.filter, update: o.updateOne.update, upsert: !!o.updateOne.upsert, arrayFilters: o.updateOne.arrayFilters };
-        if (o.updateMany) return { op: "updateMany", filter: o.updateMany.filter, update: o.updateMany.update, upsert: !!o.updateMany.upsert, arrayFilters: o.updateMany.arrayFilters };
-        if (o.replaceOne) return { op: "replaceOne", filter: o.replaceOne.filter, replacement: o.replaceOne.replacement, upsert: !!o.replaceOne.upsert };
-        if (o.deleteOne)  return { op: "deleteOne", filter: o.deleteOne.filter };
-        if (o.deleteMany) return { op: "deleteMany", filter: o.deleteMany.filter };
-        throw new Error("Unknown bulkWrite operation");
+        var op = Object.keys(o)[0];
+        var spec = o[op] || {};
+        if (op === "insertOne") return { op: op, document: spec.document };
+        if (!_WRITE_OPTS[op]) throw new Error("Unknown bulkWrite operation");
+        var opts = _clean(spec);
+        delete opts.filter;
+        delete opts.update;
+        delete opts.replacement;
+        var fields = op === "replaceOne" ? { replacement: spec.replacement } : op.indexOf("update") === 0 ? { update: spec.update } : {};
+        return _writeOp(op, spec.filter, fields, opts);
       });
-      return _runWrite(dbn, c, ordered, mapped);
+      return _runWrite(dbn, c, batch.ordered, mapped.map(batch.apply));
     },
 
     initializeOrderedBulkOp()   { return makeBulk(dbn, c, true); },
     initializeUnorderedBulkOp() { return makeBulk(dbn, c, false); },
 
     // findAndModify family → findAndModify command (gated by read-only on the command channel)
-    findOneAndUpdate(filter, update, opts) {
-      opts = opts || {};
-      var cmd = { findAndModify: c, query: filter || {}, update: update };
-      if (opts.upsert) cmd.upsert = true;
-      if (opts.returnNewDocument || opts.returnDocument === "after") cmd.new = true;
-      if (opts.sort) cmd.sort = opts.sort;
-      if (opts.projection) cmd.fields = opts.projection;
-      var r = JSON.parse(__runCommand(dbn, JSON.stringify(cmd)));
+    _findAndModify(method, filter, change, options) {
+      var opts = _pick(options, ["upsert", "returnNewDocument", "returnDocument", "returnOriginal", "sort", "projection", "fields",
+        "arrayFilters", "collation", "hint", "let", "comment", "maxTimeMS", "writeConcern", "bypassDocumentValidation"], method);
+      var cmd = Object.assign({ findAndModify: c, query: _filter(filter, method) }, change);
+      if (opts.returnNewDocument || opts.returnDocument === "after" || opts.returnOriginal === false) cmd.new = true;
+      if (opts.projection || opts.fields) cmd.fields = opts.projection || opts.fields;
+      ["returnNewDocument", "returnDocument", "returnOriginal", "projection", "fields"].forEach(function (k) { delete opts[k]; });
+      var r = _cmd(dbn, Object.assign(cmd, opts));
       return r.value != null ? r.value : null;
+    },
+    findOneAndUpdate(filter, update, opts) {
+      // The command replaces the whole document when the update has no operators.
+      if (!Array.isArray(update) && !(update && String(Object.keys(update)[0]).charAt(0) === "$")) {
+        throw new Error("findOneAndUpdate() needs update operators such as $set; use findOneAndReplace() to replace the document");
+      }
+      return this._findAndModify("findOneAndUpdate", filter, { update: update }, opts);
     },
     findOneAndReplace(filter, replacement, opts) {
-      return this.findOneAndUpdate(filter, replacement, opts);
+      if (!replacement || String(Object.keys(replacement)[0]).charAt(0) === "$") {
+        throw new Error("findOneAndReplace() needs a replacement document without update operators");
+      }
+      return this._findAndModify("findOneAndReplace", filter, { update: replacement }, opts);
     },
     findOneAndDelete(filter, opts) {
-      opts = opts || {};
-      var cmd = { findAndModify: c, query: filter || {}, remove: true };
-      if (opts.sort) cmd.sort = opts.sort;
-      if (opts.projection) cmd.fields = opts.projection;
-      var r = JSON.parse(__runCommand(dbn, JSON.stringify(cmd)));
-      return r.value != null ? r.value : null;
+      return this._findAndModify("findOneAndDelete", filter, { remove: true }, opts);
     },
     findAndModify(spec) {
-      spec = spec || {};
-      var cmd = { findAndModify: c, query: spec.query || {} };
-      if (spec.update) cmd.update = spec.update;
-      if (spec.remove) cmd.remove = true;
-      if (spec.upsert) cmd.upsert = true;
-      if (spec.new) cmd.new = true;
-      if (spec.sort) cmd.sort = spec.sort;
-      if (spec.fields) cmd.fields = spec.fields;
-      var r = JSON.parse(__runCommand(dbn, JSON.stringify(cmd)));
-      return r.value != null ? r.value : null;
+      var opts = _clean(spec);
+      var change = opts.remove ? { remove: true } : { update: opts.update };
+      if (opts.new) opts.returnNewDocument = true;
+      var query = opts.query;
+      ["query", "update", "remove", "new"].forEach(function (k) { delete opts[k]; });
+      return this._findAndModify("findAndModify", query, change, opts);
     },
 
     // ── Indexes / DDL (route through runCommand; read-only enforced in Rust) ──
     createIndex(keys, opts) {
       var spec = Object.assign({ key: keys }, opts || {});
       if (!spec.name) {
-        spec.name = Object.keys(keys).map(function (k) { return k + "_" + keys[k]; }).join("_");
+        spec.name = _indexName(keys);
       }
-      return JSON.parse(__runCommand(dbn, JSON.stringify({ createIndexes: c, indexes: [spec] })));
+      return _cmd(dbn, { createIndexes: c, indexes: [spec] });
     },
     createIndexes(keysArray, opts) {
       var indexes = (keysArray || []).map(function (keys) {
         var spec = Object.assign({ key: keys }, opts || {});
         if (!spec.name) {
-          spec.name = Object.keys(keys).map(function (k) { return k + "_" + keys[k]; }).join("_");
+          spec.name = _indexName(keys);
         }
         return spec;
       });
-      return JSON.parse(__runCommand(dbn, JSON.stringify({ createIndexes: c, indexes: indexes })));
+      return _cmd(dbn, { createIndexes: c, indexes: indexes });
     },
     dropIndex(index) {
-      return JSON.parse(__runCommand(dbn, JSON.stringify({ dropIndexes: c, index: index })));
+      return _cmd(dbn, { dropIndexes: c, index: index });
     },
     dropIndexes(index) {
-      return JSON.parse(__runCommand(dbn, JSON.stringify({ dropIndexes: c, index: index || "*" })));
+      return _cmd(dbn, { dropIndexes: c, index: index || "*" });
     },
-    getIndexes() {
-      var r = JSON.parse(__runCommand(dbn, JSON.stringify({ listIndexes: c })));
-      return (r.cursor && r.cursor.firstBatch) || [];
-    },
+    getIndexes() { return _rows(JSON.parse(__cursorCommand(dbn, __stringify({ listIndexes: c })))); },
     hideIndex(index) {
       var key = typeof index === "string" ? "name" : "keyPattern";
       var mod = { index: {} };
       mod.index[key] = index;
       mod.index.hidden = true;
-      return JSON.parse(__runCommand(dbn, JSON.stringify({ collMod: c, index: mod.index })));
+      return _cmd(dbn, { collMod: c, index: mod.index });
     },
     unhideIndex(index) {
       var key = typeof index === "string" ? "name" : "keyPattern";
       var idx = {};
       idx[key] = index;
       idx.hidden = false;
-      return JSON.parse(__runCommand(dbn, JSON.stringify({ collMod: c, index: idx })));
+      return _cmd(dbn, { collMod: c, index: idx });
     },
     reIndex() {
-      return JSON.parse(__runCommand(dbn, JSON.stringify({ reIndex: c })));
+      return _cmd(dbn, { reIndex: c });
     },
     drop() {
-      return JSON.parse(__runCommand(dbn, JSON.stringify({ drop: c })));
+      return _cmd(dbn, { drop: c });
     },
     renameCollection(target, dropTarget) {
       // renameCollection is an admin command: full namespaces, run against admin db.
       var cmd = { renameCollection: dbn + "." + c, to: dbn + "." + target };
       if (dropTarget) cmd.dropTarget = true;
-      return JSON.parse(__runCommand("admin", JSON.stringify(cmd)));
+      return _cmd("admin", cmd);
     },
 
     // ── Collection admin ──────────────────────────────────────────────────
     stats(scale) {
       var cmd = { collStats: c };
       if (scale !== undefined) cmd.scale = scale;
-      return JSON.parse(__runCommand(dbn, JSON.stringify(cmd)));
+      return _cmd(dbn, cmd);
     },
     dataSize()       { return _num(this.stats().size); },
     storageSize()    { return _num(this.stats().storageSize); },
@@ -649,7 +873,7 @@ function makeColl(dbn, c) {
       var cmd = { validate: c };
       if (opts && opts.full) cmd.full = true;
       if (opts && opts.repair) cmd.repair = true;
-      return JSON.parse(__runCommand(dbn, JSON.stringify(cmd)));
+      return _cmd(dbn, cmd);
     },
     latencyStats(opts) {
       var stage = { $collStats: { latencyStats: { histograms: !!(opts && opts.histograms) } } };
@@ -662,15 +886,15 @@ function makeColl(dbn, c) {
         find(q, p) {
           var inner = { find: c_, filter: q || {} };
           if (p) inner.projection = p;
-          return JSON.parse(__runCommand(dbn_, JSON.stringify({ explain: inner, verbosity: v })));
+          return _cmd(dbn_, { explain: inner, verbosity: v });
         },
         aggregate(pipeline) {
           var inner = { aggregate: c_, pipeline: pipeline || [], cursor: {} };
-          return JSON.parse(__runCommand(dbn_, JSON.stringify({ explain: inner, verbosity: v })));
+          return _cmd(dbn_, { explain: inner, verbosity: v });
         },
         count(q) {
           var inner = { count: c_, query: q || {} };
-          return JSON.parse(__runCommand(dbn_, JSON.stringify({ explain: inner, verbosity: v })));
+          return _cmd(dbn_, { explain: inner, verbosity: v });
         },
       };
     },
@@ -685,44 +909,44 @@ function makeDb(name) {
     getSiblingDB(n)   { return makeDb(n); },
     getCollection(c)  { return makeColl(name, c); },
     getCollectionNames() { return JSON.parse(__listCollections(name)); },
-    runCommand(cmd)   { return JSON.parse(__runCommand(name, JSON.stringify(cmd))); },
-    adminCommand(cmd) { return JSON.parse(__adminCommand(JSON.stringify(cmd))); },
+    runCommand(cmd)   { return __parse(__runCommand(name, __stringify(cmd))); },
+    adminCommand(cmd) { return __parse(__adminCommand(__stringify(cmd))); },
 
     // ── Database diagnostics ──────────────────────────────────────────────
     stats(scale) {
       var cmd = { dbStats: 1 };
       if (scale !== undefined) cmd.scale = scale;
-      return JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      return _cmd(name, cmd);
     },
     serverStatus(opts) {
-      return JSON.parse(__adminCommand(JSON.stringify(Object.assign({ serverStatus: 1 }, opts || {}))));
+      return _admin(Object.assign({ serverStatus: 1 }, opts || {}));
     },
-    hostInfo()         { return JSON.parse(__adminCommand(JSON.stringify({ hostInfo: 1 }))); },
+    hostInfo()         { return _admin({ hostInfo: 1 }); },
     currentOp(arg) {
       var cmd = { currentOp: 1 };
       if (arg && typeof arg === "object") Object.assign(cmd, arg);
       else if (arg === true) cmd.$all = true;
-      return JSON.parse(__adminCommand(JSON.stringify(cmd)));
+      return _admin(cmd);
     },
-    killOp(opid)       { return JSON.parse(__adminCommand(JSON.stringify({ killOp: 1, op: opid }))); },
-    serverBuildInfo()  { return JSON.parse(__adminCommand(JSON.stringify({ buildInfo: 1 }))); },
-    serverCmdLineOpts(){ return JSON.parse(__adminCommand(JSON.stringify({ getCmdLineOpts: 1 }))); },
+    killOp(opid)       { return _admin({ killOp: 1, op: opid }); },
+    serverBuildInfo()  { return _admin({ buildInfo: 1 }); },
+    serverCmdLineOpts(){ return _admin({ getCmdLineOpts: 1 }); },
     version()          { return this.serverBuildInfo().version; },
-    hello()            { return JSON.parse(__runCommand(name, JSON.stringify({ hello: 1 }))); },
+    hello()            { return _cmd(name, { hello: 1 }); },
     commandHelp(cmdName) {
       var cmd = {}; cmd[cmdName] = 1; cmd.help = true;
-      return JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      return _cmd(name, cmd);
     },
-    listCommands()     { return JSON.parse(__runCommand(name, JSON.stringify({ listCommands: 1 }))); },
-    getProfilingStatus() { return JSON.parse(__runCommand(name, JSON.stringify({ profile: -1 }))); },
+    listCommands()     { return _cmd(name, { listCommands: 1 }); },
+    getProfilingStatus() { return _cmd(name, { profile: -1 }); },
     setProfilingLevel(level, opts) {
       var cmd = { profile: level };
       if (opts && opts.slowms !== undefined) cmd.slowms = opts.slowms;
       if (opts && opts.sampleRate !== undefined) cmd.sampleRate = opts.sampleRate;
-      return JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      return _cmd(name, cmd);
     },
     getLogComponents() {
-      var r = JSON.parse(__adminCommand(JSON.stringify({ getParameter: 1, logComponentVerbosity: 1 })));
+      var r = _admin({ getParameter: 1, logComponentVerbosity: 1 });
       return r.logComponentVerbosity;
     },
     setLogLevel(level, component) {
@@ -738,29 +962,29 @@ function makeDb(name) {
       } else {
         verbosity.verbosity = level;
       }
-      return JSON.parse(__adminCommand(JSON.stringify({ setParameter: 1, logComponentVerbosity: verbosity })));
+      return _admin({ setParameter: 1, logComponentVerbosity: verbosity });
     },
-    getLog(logName)    { return JSON.parse(__adminCommand(JSON.stringify({ getLog: logName || "global" }))); },
+    getLog(logName)    { return _admin({ getLog: logName || "global" }); },
 
     // ── DDL & database utilities ──────────────────────────────────────────
     createCollection(collName, opts) {
-      return JSON.parse(__runCommand(name, JSON.stringify(Object.assign({ create: collName }, opts || {}))));
+      return _cmd(name, Object.assign({ create: collName }, opts || {}));
     },
     createView(viewName, source, pipeline, opts) {
       var cmd = Object.assign({ create: viewName, viewOn: source, pipeline: pipeline || [] }, opts || {});
-      return JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      return _cmd(name, cmd);
     },
-    dropDatabase()     { return JSON.parse(__runCommand(name, JSON.stringify({ dropDatabase: 1 }))); },
+    dropDatabase()     { return _cmd(name, { dropDatabase: 1 }); },
     getCollectionInfos(filter) {
       var cmd = { listCollections: 1 };
       if (filter) cmd.filter = filter;
-      var r = JSON.parse(__runCommand(name, JSON.stringify(cmd)));
-      return (r.cursor && r.cursor.firstBatch) || [];
+      return _rows(JSON.parse(__cursorCommand(name, __stringify(cmd))));
     },
     aggregate(pipeline, opts) {
-      var cmd = Object.assign({ aggregate: 1, pipeline: pipeline || [], cursor: {} }, opts || {});
-      var r = JSON.parse(__runCommand(name, JSON.stringify(cmd)));
-      return (r.cursor && r.cursor.firstBatch) || [];
+      // A plain array, plus toArray() so mongosh scripts that treat it as a cursor work.
+      var rows = _rows(JSON.parse(__aggregate(name, "", __stringify(pipeline || []), __stringify(_clean(opts)))));
+      Object.defineProperty(rows, "toArray", { value: function () { return rows; } });
+      return rows;
     },
 
     // ── User management (run against the owning db) ───────────────────────
@@ -771,36 +995,36 @@ function makeDb(name) {
       if (userObj.mechanisms) cmd.mechanisms = userObj.mechanisms;
       if (userObj.authenticationRestrictions) cmd.authenticationRestrictions = userObj.authenticationRestrictions;
       if (writeConcern) cmd.writeConcern = writeConcern;
-      return JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      return _cmd(name, cmd);
     },
     dropUser(username, writeConcern) {
       var cmd = { dropUser: username };
       if (writeConcern) cmd.writeConcern = writeConcern;
-      return JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      return _cmd(name, cmd);
     },
-    dropAllUsers()     { return JSON.parse(__runCommand(name, JSON.stringify({ dropAllUsersFromDatabase: 1 }))); },
+    dropAllUsers()     { return _cmd(name, { dropAllUsersFromDatabase: 1 }); },
     updateUser(username, update) {
-      return JSON.parse(__runCommand(name, JSON.stringify(Object.assign({ updateUser: username }, update || {}))));
+      return _cmd(name, Object.assign({ updateUser: username }, update || {}));
     },
     changeUserPassword(username, pwd) {
-      return JSON.parse(__runCommand(name, JSON.stringify({ updateUser: username, pwd: pwd })));
+      return _cmd(name, { updateUser: username, pwd: pwd });
     },
     grantRolesToUser(username, roles) {
-      return JSON.parse(__runCommand(name, JSON.stringify({ grantRolesToUser: username, roles: roles || [] })));
+      return _cmd(name, { grantRolesToUser: username, roles: roles || [] });
     },
     revokeRolesFromUser(username, roles) {
-      return JSON.parse(__runCommand(name, JSON.stringify({ revokeRolesFromUser: username, roles: roles || [] })));
+      return _cmd(name, { revokeRolesFromUser: username, roles: roles || [] });
     },
     getUser(username, args) {
       var cmd = { usersInfo: { user: username, db: name } };
       if (args) Object.assign(cmd, args);
-      var r = JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      var r = _cmd(name, cmd);
       return (r.users && r.users[0]) || null;
     },
     getUsers(args) {
       var cmd = { usersInfo: 1 };
       if (args) Object.assign(cmd, args);
-      var r = JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      var r = _cmd(name, cmd);
       return r.users || [];
     },
 
@@ -810,40 +1034,40 @@ function makeDb(name) {
       var cmd = { createRole: roleObj.role, privileges: roleObj.privileges || [], roles: roleObj.roles || [] };
       if (roleObj.authenticationRestrictions) cmd.authenticationRestrictions = roleObj.authenticationRestrictions;
       if (writeConcern) cmd.writeConcern = writeConcern;
-      return JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      return _cmd(name, cmd);
     },
     dropRole(rolename, writeConcern) {
       var cmd = { dropRole: rolename };
       if (writeConcern) cmd.writeConcern = writeConcern;
-      return JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      return _cmd(name, cmd);
     },
-    dropAllRoles()     { return JSON.parse(__runCommand(name, JSON.stringify({ dropAllRolesFromDatabase: 1 }))); },
+    dropAllRoles()     { return _cmd(name, { dropAllRolesFromDatabase: 1 }); },
     updateRole(rolename, update) {
-      return JSON.parse(__runCommand(name, JSON.stringify(Object.assign({ updateRole: rolename }, update || {}))));
+      return _cmd(name, Object.assign({ updateRole: rolename }, update || {}));
     },
     getRole(rolename, args) {
       var cmd = { rolesInfo: { role: rolename, db: name } };
       if (args) Object.assign(cmd, args);
-      var r = JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      var r = _cmd(name, cmd);
       return (r.roles && r.roles[0]) || null;
     },
     getRoles(args) {
       var cmd = { rolesInfo: 1 };
       if (args) Object.assign(cmd, args);
-      var r = JSON.parse(__runCommand(name, JSON.stringify(cmd)));
+      var r = _cmd(name, cmd);
       return r.roles || [];
     },
     grantPrivilegesToRole(rolename, privileges) {
-      return JSON.parse(__runCommand(name, JSON.stringify({ grantPrivilegesToRole: rolename, privileges: privileges || [] })));
+      return _cmd(name, { grantPrivilegesToRole: rolename, privileges: privileges || [] });
     },
     revokePrivilegesFromRole(rolename, privileges) {
-      return JSON.parse(__runCommand(name, JSON.stringify({ revokePrivilegesFromRole: rolename, privileges: privileges || [] })));
+      return _cmd(name, { revokePrivilegesFromRole: rolename, privileges: privileges || [] });
     },
     grantRolesToRole(rolename, roles) {
-      return JSON.parse(__runCommand(name, JSON.stringify({ grantRolesToRole: rolename, roles: roles || [] })));
+      return _cmd(name, { grantRolesToRole: rolename, roles: roles || [] });
     },
     revokeRolesFromRole(rolename, roles) {
-      return JSON.parse(__runCommand(name, JSON.stringify({ revokeRolesFromRole: rolename, roles: roles || [] })));
+      return _cmd(name, { revokeRolesFromRole: rolename, roles: roles || [] });
     },
   };
 
@@ -864,13 +1088,13 @@ var db = makeDb(__DBNAME);
 
 // ── rs.* (replication) ──────────────────────────────────────────────────────────
 var rs = __guardUnknown({
-  status()  { return JSON.parse(__adminCommand(JSON.stringify({ replSetGetStatus: 1 }))); },
-  conf()    { var r = JSON.parse(__adminCommand(JSON.stringify({ replSetGetConfig: 1 }))); return r.config || r; },
+  status()  { return _admin({ replSetGetStatus: 1 }); },
+  conf()    { var r = _admin({ replSetGetConfig: 1 }); return r.config || r; },
   config()  { return this.conf(); },
-  initiate(cfg) { return JSON.parse(__adminCommand(JSON.stringify({ replSetInitiate: cfg || {} }))); },
+  initiate(cfg) { return _admin({ replSetInitiate: cfg || {} }); },
   reconfig(cfg, opts) {
     var cmd = { replSetReconfig: cfg, force: !!(opts && opts.force) };
-    return JSON.parse(__adminCommand(JSON.stringify(cmd)));
+    return _admin(cmd);
   },
   add(hostOrCfg, arbiterOnly) {
     var cfg = this.conf();
@@ -891,57 +1115,62 @@ var rs = __guardUnknown({
     cfg.version = (cfg.version || 1) + 1;
     return this.reconfig(cfg);
   },
-  freeze(secs)   { return JSON.parse(__adminCommand(JSON.stringify({ replSetFreeze: secs || 0 }))); },
+  freeze(secs)   { return _admin({ replSetFreeze: secs || 0 }); },
   stepDown(secs, catchUp) {
     var cmd = { replSetStepDown: secs || 60 };
     if (catchUp !== undefined) cmd.secondaryCatchUpPeriodSecs = catchUp;
-    return JSON.parse(__adminCommand(JSON.stringify(cmd)));
+    return _admin(cmd);
   },
-  syncFrom(host) { return JSON.parse(__adminCommand(JSON.stringify({ replSetSyncFrom: host }))); },
+  syncFrom(host) { return _admin({ replSetSyncFrom: host }); },
   // Best-effort: derived summaries printed to the console.
   printReplicationInfo()          { printjson(this.status()); },
   printSecondaryReplicationInfo() { printjson(this.status()); },
 }, "rs");
+
+// mongosh stores the switch in config.settings; there is no command for it.
+function _setAutoSplit(enabled) {
+  return _runWrite("config", "settings", true, [_writeOp("updateOne", { _id: "autosplit" }, { update: { $set: { enabled: enabled } } }, { upsert: true })]);
+}
 
 // ── sh.* (sharding) ─────────────────────────────────────────────────────────────
 var sh = __guardUnknown({
   status() {
     // Simplified: shard list + balancer state (mongosh's full formatted status reads config.*).
     return {
-      shards: JSON.parse(__adminCommand(JSON.stringify({ listShards: 1 }))).shards || [],
-      balancer: JSON.parse(__adminCommand(JSON.stringify({ balancerStatus: 1 }))),
+      shards: _admin({ listShards: 1 }).shards || [],
+      balancer: _admin({ balancerStatus: 1 }),
     };
   },
   enableSharding(dbName, primaryShard) {
     var cmd = { enableSharding: dbName };
     if (primaryShard) cmd.primaryShard = primaryShard;
-    return JSON.parse(__adminCommand(JSON.stringify(cmd)));
+    return _admin(cmd);
   },
   shardCollection(ns, key, unique, opts) {
     var cmd = Object.assign({ shardCollection: ns, key: key, unique: !!unique }, opts || {});
-    return JSON.parse(__adminCommand(JSON.stringify(cmd)));
+    return _admin(cmd);
   },
   addShard(uri, name) {
     var cmd = { addShard: uri };
     if (name) cmd.name = name;
-    return JSON.parse(__adminCommand(JSON.stringify(cmd)));
+    return _admin(cmd);
   },
-  addShardToZone(shard, zone)      { return JSON.parse(__adminCommand(JSON.stringify({ addShardToZone: shard, zone: zone }))); },
-  removeShardFromZone(shard, zone) { return JSON.parse(__adminCommand(JSON.stringify({ removeShardFromZone: shard, zone: zone }))); },
+  addShardToZone(shard, zone)      { return _admin({ addShardToZone: shard, zone: zone }); },
+  removeShardFromZone(shard, zone) { return _admin({ removeShardFromZone: shard, zone: zone }); },
   updateZoneKeyRange(ns, min, max, zone) {
-    return JSON.parse(__adminCommand(JSON.stringify({ updateZoneKeyRange: ns, min: min, max: max, zone: zone })));
+    return _admin({ updateZoneKeyRange: ns, min: min, max: max, zone: zone });
   },
   moveChunk(ns, query, destination) {
-    return JSON.parse(__adminCommand(JSON.stringify({ moveChunk: ns, find: query, to: destination })));
+    return _admin({ moveChunk: ns, find: query, to: destination });
   },
-  splitAt(ns, middle)  { return JSON.parse(__adminCommand(JSON.stringify({ split: ns, middle: middle }))); },
-  splitFind(ns, query) { return JSON.parse(__adminCommand(JSON.stringify({ split: ns, find: query }))); },
-  startBalancer()      { return JSON.parse(__adminCommand(JSON.stringify({ balancerStart: 1 }))); },
-  stopBalancer()       { return JSON.parse(__adminCommand(JSON.stringify({ balancerStop: 1 }))); },
-  getBalancerState()   { return !!JSON.parse(__adminCommand(JSON.stringify({ balancerStatus: 1 }))).inBalancerRound; },
-  isBalancerRunning()  { return JSON.parse(__adminCommand(JSON.stringify({ balancerStatus: 1 }))); },
-  enableAutoSplit()    { return JSON.parse(__adminCommand(JSON.stringify({ balancerCollectionStatus: 1 }))); },
-  disableAutoSplit()   { return JSON.parse(__adminCommand(JSON.stringify({ balancerCollectionStatus: 1 }))); },
+  splitAt(ns, middle)  { return _admin({ split: ns, middle: middle }); },
+  splitFind(ns, query) { return _admin({ split: ns, find: query }); },
+  startBalancer()      { return _admin({ balancerStart: 1 }); },
+  stopBalancer()       { return _admin({ balancerStop: 1 }); },
+  getBalancerState()   { return _admin({ balancerStatus: 1 }).mode !== "off"; },
+  isBalancerRunning()  { return _admin({ balancerStatus: 1 }); },
+  enableAutoSplit()    { return _setAutoSplit(true); },
+  disableAutoSplit()   { return _setAutoSplit(false); },
 }, "sh");
 
 // ── __finalize ────────────────────────────────────────────────────────────────
@@ -1031,6 +1260,13 @@ function _isIdPath(path) {
   return path === "_id" || path.indexOf("_id.") === 0;
 }
 
+// The paged re-run only knows filter/pipeline, sort, projection, skip and limit.
+function _pageable(cur) {
+  return Object.keys(cur._o).every(function (k) {
+    return cur._kind === "find" && ["sort", "projection", "skip", "limit"].indexOf(k) >= 0;
+  });
+}
+
 function __explainHint() {
   if (__cursorsConstructed.length !== 1) return null;
   var cur = __cursorsConstructed[0];
@@ -1056,14 +1292,15 @@ function __finalize(v) {
     // If it HAS been opened, a row may already be buffered and a host handle may be open —
     // bypassing here would silently drop that row and leak the handle (toArray() is what
     // drains the buffer and closes the handle), so fall through to the materialize path.
-    if (v._pure && !v._noId && !pipelineUnsafe && v._buf === null) {
+    if (v._pure && !v._noId && !pipelineUnsafe && v._buf === null && _pageable(v)) {
+      __stringify(v._q); // throws on a value that cannot be sent
       // Pure cursor, no .map(), no {_id:0} projection, no $out/$merge: return the query
       // "recipe" instead of materializing anything. The frontend pages this directly via
       // query_page/aggregate (Rust only) — no rows ever cross into QuickJS's JS heap.
       // A `reshaped` pipeline is paged the same way but its rows are read-only.
       return { t: "cursorRef", kind: v._kind, db: v._db, coll: v._coll, q: v._q, o: v._o, reshaped: reshaped, explainHint: explainHint };
     }
-    const rows = v.toArray();
+    const rows = v._drain(typeof __CAP !== "undefined" ? __CAP : 0);
     return {
       t: "cursor",
       pure: v._pure && !v._noId && !reshaped,
@@ -1083,5 +1320,5 @@ function __finalize(v) {
     return { t: "none", explainHint: explainHint };
   }
 
-  return { t: "value", json: JSON.stringify(v), explainHint: explainHint };
+  return { t: "value", json: __stringify(v, true), explainHint: explainHint };
 }

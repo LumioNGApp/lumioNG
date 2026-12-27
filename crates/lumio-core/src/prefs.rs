@@ -12,10 +12,11 @@ const FILE: &str = "prefs.json";
 const MAX_IMPORT_BYTES: u64 = 32 * 1024 * 1024;
 /// Keys that never travel through export/import: every `mcp-*` key (bearer token, enabled, port, write flag)
 /// every `audit-*` key (which environments are audited) and every `workspace-*` key (the restore snapshot holds
-/// query/filter text and machine-local connection ids).
+/// query/filter text and machine-local connection ids), nor the query and filter history and the view
+/// presets, which hold the same.
 /// A settings file must neither leak the token nor be able to turn the MCP server or its write access on,
 /// and must not be able to switch auditing off for production.
-const EXCLUDED_PREFIXES: [&str; 3] = ["mcp-", "audit-", "workspace-"];
+const EXCLUDED_PREFIXES: [&str; 6] = ["mcp-", "audit-", "workspace-", "lumio.queryHistory.", "lumio.filterHistory.", "lumio.viewPresets."];
 
 fn is_excluded(key: &str) -> bool {
     EXCLUDED_PREFIXES.iter().any(|p| key.starts_with(p))
@@ -134,6 +135,16 @@ mod tests {
             .collect();
         assert_eq!(backups.len(), 1);
         assert_eq!(std::fs::read_to_string(backups[0].path()).unwrap(), "{ not json");
+    }
+
+    #[test]
+    fn query_text_stays_out_of_the_exported_settings() {
+        let dir = temp_dir("lumiong_test_prefs_history");
+        let kept = [("lumio.queryHistory.v1", "[q]"), ("lumio.filterHistory.v1", "[f]"), ("lumio.viewPresets.v1", "[p]"), ("lumio.recordQueryHistory", "true")];
+        save(&dir, &map(&kept)).unwrap();
+        export(&dir, &dir.join("out.json")).unwrap();
+        assert_eq!(read_import(&dir.join("out.json")).unwrap(), map(&kept[3..]));
+        assert_eq!(import(&dir, &dir.join("out.json")).unwrap(), map(&kept));
     }
 
     #[test]

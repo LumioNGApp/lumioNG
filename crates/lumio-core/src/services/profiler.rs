@@ -87,6 +87,16 @@ impl ProfilerHolds {
     }
 }
 
+/// Puts back every profiler setting still changed (the app is closing).
+pub async fn restore_profilers(state: State<'_, AppState>) {
+    let holds: Vec<_> = state.profiler_holds.0.lock().await.drain().collect();
+    for ((session, db), hold) in holds {
+        if let Ok(client) = state.raw_client(&session).await {
+            let _ = run_profile(&client, &db, hold.original).await;
+        }
+    }
+}
+
 #[derive(Serialize, Debug, PartialEq)]
 #[serde(tag = "status", rename_all = "camelCase")]
 pub enum ProfileStart {

@@ -35,6 +35,7 @@ pub mod secrets;
 pub mod sql_export;
 pub mod sql_import;
 pub mod sql_stream;
+mod text_file;
 pub mod ssh_tunnel;
 pub mod state;
 pub mod util;

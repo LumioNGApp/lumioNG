@@ -23,34 +23,46 @@ impl CsvDelimiter {
     }
 }
 
-/// Inserts `value` at a possibly dotted `path` inside `doc`, creating intermediate sub-documents as needed; a colliding
-/// non-document value is overwritten rather than erroring.
-fn insert_dotted(doc: &mut Document, path: &str, value: Bson) {
+/// Inserts `value` at a possibly dotted `path` inside `doc`, creating sub-documents as needed. `false`
+/// when another column already put a value there (`a` next to `a.b`).
+fn insert_dotted(doc: &mut Document, path: &str, value: Bson) -> bool {
     match path.split_once('.') {
+        None if doc.contains_key(path) => false,
         None => {
             doc.insert(path, value);
+            true
         }
-        Some((head, rest)) => {
-            let entry = doc
-                .entry(head.to_string())
-                .or_insert_with(|| Bson::Document(Document::new()));
-            if !matches!(entry, Bson::Document(_)) {
-                *entry = Bson::Document(Document::new());
-            }
-            if let Bson::Document(sub) = entry {
-                insert_dotted(sub, rest, value);
-            }
-        }
+        Some((head, rest)) => match doc.entry(head.to_string()).or_insert_with(|| Bson::Document(Document::new())) {
+            Bson::Document(sub) => insert_dotted(sub, rest, value),
+            _ => false,
+        },
     }
 }
 
+/// Whether one of two columns is the other's parent (`a` and `a.b`), or both are the same.
+fn overlaps(a: &str, b: &str) -> bool {
+    let under = |x: &str, y: &str| y.strip_prefix(x).is_some_and(|r| r.is_empty() || r.starts_with('.'));
+    under(a, b) || under(b, a)
+}
+
 /// Converts one CSV row into a document: each cell goes through `infer_bson`, then lands at its (possibly dotted) header path.
-pub fn unflatten_row(headers: &[String], values: &[String], opts: &InferOptions) -> Document {
+/// Of two overlapping columns the empty cell gives way; two values there are an error.
+pub fn unflatten_row(headers: &[String], values: &[String], opts: &InferOptions) -> Result<Document, String> {
     let mut doc = Document::new();
-    for (header, value) in headers.iter().zip(values.iter()) {
-        insert_dotted(&mut doc, header, infer_bson(value, opts));
+    if headers.iter().zip(values).all(|(header, value)| insert_dotted(&mut doc, header, infer_bson(value, opts))) {
+        return Ok(doc);
     }
-    doc
+    doc.clear();
+    for (i, (header, value)) in headers.iter().zip(values).enumerate() {
+        let taken = |(j, (h, v)): (usize, (&String, &String))| j != i && overlaps(h, header) && (!v.is_empty() || j < i);
+        if value.is_empty() && headers.iter().zip(values).enumerate().any(taken) {
+            continue;
+        }
+        if !insert_dotted(&mut doc, header, infer_bson(value, opts)) {
+            return Err(format!("the column `{header}` and another column hold values for the same field"));
+        }
+    }
+    Ok(doc)
 }
 
 /// Opens a CSV reader over `rdr` and returns its owned header row alongside the reader, ready for `.records()`.
@@ -132,7 +144,10 @@ pub fn convert_record(
     match result {
         Ok(record) => {
             let values: Vec<String> = record.iter().map(|s| s.to_string()).collect();
-            CsvRow::Doc(row_no, unflatten_row(headers, &values, opts))
+            match unflatten_row(headers, &values, opts) {
+                Ok(doc) => CsvRow::Doc(row_no, doc),
+                Err(e) => CsvRow::ParseError(row_no, e),
+            }
         }
         Err(e) => CsvRow::ParseError(row_no, e.to_string()),
     }
@@ -166,7 +181,7 @@ mod tests {
             &["id".into(), "name".into()],
             &["1".into(), "Ada".into()],
             &opts(true, true),
-        );
+        ).unwrap();
         assert_eq!(doc.get_i64("id").unwrap(), 1);
         assert_eq!(doc.get_str("name").unwrap(), "Ada");
     }
@@ -177,7 +192,7 @@ mod tests {
             &["address.city".into(), "address.zip".into()],
             &["Hanoi".into(), "100000".into()],
             &opts(true, true),
-        );
+        ).unwrap();
         let address = doc.get_document("address").unwrap();
         assert_eq!(address.get_str("city").unwrap(), "Hanoi");
         assert_eq!(address.get_i64("zip").unwrap(), 100000);
@@ -189,7 +204,7 @@ mod tests {
             &["a.b.c".into()],
             &["42".into()],
             &opts(true, true),
-        );
+        ).unwrap();
         let a = doc.get_document("a").unwrap();
         let b = a.get_document("b").unwrap();
         assert_eq!(b.get_i64("c").unwrap(), 42);
@@ -201,7 +216,7 @@ mod tests {
             &["a.b.c".into(), "a.b.d".into(), "a.e".into()],
             &["1".into(), "2".into(), "3".into()],
             &opts(true, true),
-        );
+        ).unwrap();
         let a = doc.get_document("a").unwrap();
         assert_eq!(a.get_document("b").unwrap().get_i64("c").unwrap(), 1);
         assert_eq!(a.get_document("b").unwrap().get_i64("d").unwrap(), 2);
@@ -215,20 +230,20 @@ mod tests {
             &["meta.tags".into()],
             &[r#"["a","b"]"#.into()],
             &opts(true, true),
-        );
+        ).unwrap();
         let meta = doc.get_document("meta").unwrap();
         assert_eq!(meta.get_array("tags").unwrap().len(), 2);
     }
 
     #[test]
     fn unflatten_row_infers_a_plain_numeric_column_as_int64() {
-        let doc = unflatten_row(&["n".into()], &["7".into()], &opts(true, true));
+        let doc = unflatten_row(&["n".into()], &["7".into()], &opts(true, true)).unwrap();
         assert_eq!(doc.get_i64("n").unwrap(), 7);
     }
 
     #[test]
     fn unflatten_row_leaves_cells_as_strings_when_both_infer_flags_are_off() {
-        let doc = unflatten_row(&["n".into()], &["7".into()], &opts(false, false));
+        let doc = unflatten_row(&["n".into()], &["7".into()], &opts(false, false)).unwrap();
         assert_eq!(doc.get_str("n").unwrap(), "7");
     }
 

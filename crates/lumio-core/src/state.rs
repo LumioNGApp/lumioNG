@@ -43,32 +43,26 @@ pub struct SessionMeta {
     pub read_only: bool,
 }
 
-/// The family of operations a cancel flag covers. Kept apart so Stop in a query tab never aborts a
-/// background export, and starting a grid query never resets an export's pending cancel.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CancelScope {
-    /// Grid/query commands and scripts — cancelled by the query tab's Stop.
-    Interactive,
-    /// Exports, imports and GridFS downloads — cancelled from the job's own Cancel.
-    Job,
-}
-
 tokio::task_local! {
-    /// The cancel token of one query-tab run (see [`with_run_cancel`]).
+    /// The cancel token of one run or job (see [`with_run_cancel`]).
     static RUN_CANCEL: Arc<AtomicBool>;
 }
 
-/// Runs `fut` with its own cancel token: the interactive queries and scripts it starts poll `cancel`
-/// instead of the session's shared flag, so Stop (or closing the tab) cancels this run only.
+/// Runs `fut` with its own cancel token: Stop, or a job's Cancel, reaches this run only.
 pub async fn with_run_cancel<F: std::future::Future>(cancel: Arc<AtomicBool>, fut: F) -> F::Output {
     RUN_CANCEL.scope(cancel, fut).await
+}
+
+/// The token a cancellable operation polls: the enclosing run's, else one nobody sets.
+pub fn run_cancel() -> Arc<AtomicBool> {
+    RUN_CANCEL.try_with(Arc::clone).unwrap_or_default()
 }
 
 #[derive(Default)]
 pub struct AppState {
     pub sessions: Mutex<HashMap<String, Session>>,
-    /// Cooperative cancel flags, one per session and scope.
-    pub cancels: Mutex<HashMap<(String, CancelScope), Arc<AtomicBool>>>,
+    /// Newest connect attempt or disconnect of each session id: an older attempt must not land after it.
+    attempts: std::sync::Mutex<HashMap<String, u64>>,
     /// Running change streams, keyed by (session, watch id); dropping the sender stops the stream.
     pub watches: Mutex<HashMap<(String, String), tokio::sync::oneshot::Sender<()>>>,
     /// Profiler levels the app raised, so they can be put back (see `services::profiler`).
@@ -84,6 +78,24 @@ impl AppState {
     /// ever sees a decrypting session without its raw twin.
     pub async fn insert_session(&self, session_id: String, session: Session) {
         self.sessions.lock().await.insert(session_id, session);
+    }
+
+    /// Starts a connect of `session_id`; pass the number to [`Self::finish_connect`].
+    pub fn begin_connect(&self, session_id: &str) -> u64 {
+        let mut a = self.attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let n = a.entry(session_id.to_string()).or_default();
+        *n += 1;
+        *n
+    }
+
+    /// Registers the session unless it was closed or connected again meanwhile (returns false).
+    pub async fn finish_connect(&self, session_id: String, attempt: u64, session: Session) -> bool {
+        let mut sessions = self.sessions.lock().await;
+        if self.attempts.lock().unwrap_or_else(std::sync::PoisonError::into_inner).get(&session_id) != Some(&attempt) {
+            return false;
+        }
+        sessions.insert(session_id, session);
+        true
     }
 
     /// The client that never decrypts: ciphertext (BinData 6) comes back as stored. For sessions
@@ -112,12 +124,14 @@ impl AppState {
             .ok_or(AppError::NotConnected)
     }
 
-    /// Relabels a live session (the user changed the connection's environment or name while it is open).
-    pub async fn set_meta(&self, session_id: &str, label: String, environment: String) -> Result<(), AppError> {
+    /// Updates a live session after the user changed its connection's name, environment or read-only
+    /// setting while it is open.
+    pub async fn set_meta(&self, session_id: &str, label: String, environment: String, read_only: bool) -> Result<(), AppError> {
         let mut g = self.sessions.lock().await;
         let s = g.get_mut(session_id).ok_or(AppError::NotConnected)?;
         s.label = label;
         s.environment = environment;
+        s.read_only = read_only;
         Ok(())
     }
 
@@ -174,8 +188,8 @@ impl AppState {
 
     /// Drops the session (closing its SSH tunnel, if any) and its cancel flag together.
     pub async fn remove_session(&self, session_id: &str) {
+        self.begin_connect(session_id);
         self.sessions.lock().await.remove(session_id);
-        self.cancels.lock().await.retain(|(id, _), _| id != session_id);
         self.watches.lock().await.retain(|(id, _), _| id != session_id);
         self.compare.forget_session(session_id);
     }
@@ -192,30 +206,11 @@ impl AppState {
         Ok(client)
     }
 
-    /// Returns the session's cancel flag, creating a fresh (false) one on first access.
-    pub async fn cancel_flag(&self, session_id: &str, scope: CancelScope) -> Arc<AtomicBool> {
-        let mut g = self.cancels.lock().await;
-        g.entry((session_id.to_string(), scope)).or_default().clone()
-    }
-
-    pub async fn request_cancel(&self, session_id: &str, scope: CancelScope) {
-        self.cancel_flag(session_id, scope).await.store(true, std::sync::atomic::Ordering::Relaxed);
-    }
-
-    /// The flag an interactive op polls: the enclosing run's own token ([`with_run_cancel`], never
-    /// reset), else the session's flag, freshly reset.
-    pub async fn begin_interactive(&self, session_id: &str) -> Arc<AtomicBool> {
-        match RUN_CANCEL.try_with(Arc::clone) {
-            Ok(token) => token,
-            Err(_) => self.begin_cancel(session_id, CancelScope::Interactive).await,
+    /// Closes the SSH tunnel of a session about to be replaced, freeing its local port.
+    pub async fn close_tunnel(&self, session_id: &str) {
+        if let Some(s) = self.sessions.lock().await.get_mut(session_id) {
+            s.tunnel = None;
         }
-    }
-
-    /// Fetches the session's cancel flag and resets it to `false`, ready for a new cancellable op.
-    pub async fn begin_cancel(&self, session_id: &str, scope: CancelScope) -> Arc<AtomicBool> {
-        let flag = self.cancel_flag(session_id, scope).await;
-        flag.store(false, std::sync::atomic::Ordering::Relaxed);
-        flag
     }
 }
 
@@ -227,6 +222,20 @@ mod tests {
         // Clients connect lazily: nothing is contacted until an operation runs.
         futures::executor::block_on(async { Client::with_uri_str(format!("mongodb://127.0.0.1:1/{db}")).await.unwrap() })
     }
+    #[tokio::test]
+    async fn an_abandoned_connect_never_replaces_a_newer_one() {
+        let session = |label: &str| Session::new(lazy("main"), false, label.into(), String::new());
+        let state = AppState::default();
+        let (old, new) = (state.begin_connect("s"), state.begin_connect("s"));
+        assert!(state.finish_connect("s".into(), new, session("new")).await);
+        assert!(!state.finish_connect("s".into(), old, session("old")).await);
+        assert_eq!(state.meta("s").await.unwrap().label, "new");
+        let pending = state.begin_connect("s");
+        state.remove_session("s").await;
+        assert!(!state.finish_connect("s".into(), pending, session("late")).await, "closed while connecting");
+        assert!(state.meta("s").await.is_err());
+    }
+
     fn db_of(c: &Client) -> String {
         c.default_database().unwrap().name().to_string()
     }
@@ -262,10 +271,14 @@ mod tests {
             .await;
         let m = state.meta("s1").await.unwrap();
         assert_eq!(m, SessionMeta { label: "Orders".into(), environment: "prod".into(), read_only: true });
-        state.set_meta("s1", "Orders 2".into(), "staging".into()).await.unwrap();
+        assert!(state.ensure_writable("s1").await.is_err());
+        state.set_meta("s1", "Orders 2".into(), "staging".into(), false).await.unwrap();
         assert_eq!(state.meta("s1").await.unwrap().environment, "staging");
+        assert!(state.ensure_writable("s1").await.is_ok(), "read-only follows the edited connection");
+        state.set_meta("s1", "Orders 2".into(), "staging".into(), true).await.unwrap();
+        assert!(state.ensure_writable("s1").await.is_err());
         assert!(matches!(state.meta("nope").await.unwrap_err(), AppError::NotConnected));
-        assert!(matches!(state.set_meta("nope", "".into(), "".into()).await.unwrap_err(), AppError::NotConnected));
+        assert!(matches!(state.set_meta("nope", "".into(), "".into(), false).await.unwrap_err(), AppError::NotConnected));
     }
 
     #[tokio::test]
@@ -293,18 +306,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn remove_session_clears_its_cancel_flag_too() {
-        let state = AppState::default();
-        state.insert_session("s1".into(), Session::new(Client::with_uri_str("mongodb://localhost").await.unwrap(), false, "".into(), "".into())).await;
-        state.cancel_flag("s1", CancelScope::Job).await;
-        state.cancel_flag("s2", CancelScope::Job).await;
-        state.remove_session("s1").await;
-        assert!(state.sessions.lock().await.get("s1").is_none());
-        assert!(state.cancels.lock().await.keys().all(|(id, _)| id != "s1"));
-        assert_eq!(state.cancels.lock().await.len(), 1);
-    }
-
-    #[tokio::test]
     async fn ensure_writable_blocks_read_only_session() {
         let state = AppState::default();
         state.insert_session("s1".into(), Session::new(Client::with_uri_str("mongodb://localhost").await.unwrap(), true, "".into(), "".into())).await;
@@ -314,47 +315,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn cancel_flag_is_stable_and_settable() {
-        let state = AppState::default();
-        let f = state.cancel_flag("s1", CancelScope::Interactive).await;
-        assert!(!f.load(std::sync::atomic::Ordering::Relaxed));
-        state.request_cancel("s1", CancelScope::Interactive).await;
-        assert!(state.cancel_flag("s1", CancelScope::Interactive).await.load(std::sync::atomic::Ordering::Relaxed));
-        state.begin_cancel("s1", CancelScope::Interactive).await;
-        assert!(!state.cancel_flag("s1", CancelScope::Interactive).await.load(std::sync::atomic::Ordering::Relaxed));
+    async fn runs_cancel_separately() {
+        let (a, b) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let job_a = with_run_cancel(a.clone(), async { run_cancel() }).await;
+        let job_b = with_run_cancel(b, async { run_cancel() }).await;
+        a.store(true, std::sync::atomic::Ordering::Relaxed);
+        assert!(job_a.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!job_b.load(std::sync::atomic::Ordering::Relaxed));
     }
 
     #[tokio::test]
-    async fn begin_cancel_resets_a_previously_set_flag() {
-        let state = AppState::default();
-        state.request_cancel("s1", CancelScope::Interactive).await;
-        let flag = state.begin_cancel("s1", CancelScope::Interactive).await;
-        assert!(!flag.load(std::sync::atomic::Ordering::Relaxed));
-    }
-
-    #[tokio::test]
-    async fn a_run_token_is_used_inside_its_scope_and_never_reset() {
-        let state = AppState::default();
-        let token = Arc::new(AtomicBool::new(true));
-        let inside = with_run_cancel(token.clone(), state.begin_interactive("s1")).await;
-        assert!(Arc::ptr_eq(&inside, &token));
-        assert!(inside.load(std::sync::atomic::Ordering::Relaxed), "a Stop that came first is kept");
-        // Outside a run: the session flag, reset; a run's token never touches it.
-        state.request_cancel("s1", CancelScope::Interactive).await;
-        let session = state.begin_interactive("s1").await;
-        assert!(!Arc::ptr_eq(&session, &token) && !session.load(std::sync::atomic::Ordering::Relaxed));
-    }
-
-    #[tokio::test]
-    async fn scopes_are_independent() {
-        let state = AppState::default();
-        let job = state.begin_cancel("s1", CancelScope::Job).await;
-        // Stop in a query tab must not abort the export…
-        state.request_cancel("s1", CancelScope::Interactive).await;
-        assert!(!job.load(std::sync::atomic::Ordering::Relaxed));
-        // …and a new grid query must not swallow the export's pending cancel.
-        state.request_cancel("s1", CancelScope::Job).await;
-        state.begin_cancel("s1", CancelScope::Interactive).await;
-        assert!(job.load(std::sync::atomic::Ordering::Relaxed));
+    async fn a_stop_that_came_before_the_run_is_kept() {
+        let inside = with_run_cancel(Arc::new(AtomicBool::new(true)), async { run_cancel() }).await;
+        assert!(inside.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!run_cancel().load(std::sync::atomic::Ordering::Relaxed), "outside a run: never cancelled");
     }
 }

@@ -1,12 +1,12 @@
 use crate::error::AppError;
 use crate::json_bson::canonical_string_to_bson;
-use crate::state::{AppState, CancelScope};
+use crate::state::AppState;
 use base64::{engine::general_purpose::STANDARD, Engine as _};
 use futures::io::AsyncReadExt;
 use mongodb::options::GridFsBucketOptions;
 use crate::core::{State, Channel};
 
-use super::import_export::{check_cancelled, cleanup_on_err, create_output_writer};
+use super::import_export::{check_cancelled, OutputFile};
 
 /// Hard cap on `gridfs_preview_bytes`; must match the UI's preview cap (`GRIDFS_PREVIEW_CAP_BYTES`
 /// in `domain/gridfsPreview.ts`). The read is bounded with `.take()`, so an oversized file is never
@@ -92,7 +92,7 @@ pub async fn gridfs_preview_bytes(
 }
 
 /// Streams a GridFS file straight to `dest_path` on disk -- bytes never round-trip through the
-/// frontend. Checks the session's job cancel flag every read iteration, so `cancel_export` stops it.
+/// frontend. Checks the session's job cancel flag every read iteration, so a cancelled download stops soon.
 /// `total_bytes` comes from the caller (the file's list row) rather than being re-queried.
 pub async fn gridfs_download(
     session_id: String,
@@ -104,34 +104,29 @@ pub async fn gridfs_download(
     on_progress: Channel<GridfsDownloadProgress>,
     state: State<'_, AppState>,
 ) -> Result<(), AppError> {
-    let cancel = state.begin_cancel(&session_id, CancelScope::Job).await;
+    let cancel = crate::state::run_cancel();
     let client = state.client(&session_id).await?;
     let id = canonical_string_to_bson(&file_id)?;
     let gridfs_bucket = bucket_for(&client, &db, &bucket);
     let mut stream = gridfs_bucket.open_download_stream(id).await?;
 
-    let p = std::path::Path::new(&dest_path);
-    let mut w = create_output_writer(p)?;
-
-    let bytes_written = cleanup_on_err(p, async {
-        use std::io::Write;
-        let mut buf = vec![0u8; DOWNLOAD_BUF_SIZE];
-        let mut tracker = DownloadProgressTracker::new();
-        loop {
-            check_cancelled(&cancel)?;
-            let n = stream.read(&mut buf).await.map_err(AppError::io)?;
-            if n == 0 {
-                break;
-            }
-            w.write_all(&buf[..n]).map_err(AppError::io)?;
-            if let Some(done) = tracker.record(n as u64) {
-                let _ = on_progress.send(GridfsDownloadProgress { done, total: total_bytes });
-            }
+    let mut w = OutputFile::create(&dest_path)?;
+    use std::io::Write;
+    let mut buf = vec![0u8; DOWNLOAD_BUF_SIZE];
+    let mut tracker = DownloadProgressTracker::new();
+    loop {
+        check_cancelled(&cancel)?;
+        let n = stream.read(&mut buf).await.map_err(AppError::io)?;
+        if n == 0 {
+            break;
         }
-        w.flush().map_err(AppError::io)?;
-        Ok(tracker.done())
-    })
-    .await?;
+        w.write_all(&buf[..n]).map_err(AppError::io)?;
+        if let Some(done) = tracker.record(n as u64) {
+            let _ = on_progress.send(GridfsDownloadProgress { done, total: total_bytes });
+        }
+    }
+    w.finish()?;
+    let bytes_written = tracker.done();
 
     // Report the actual number of bytes streamed/written, not the caller-supplied `total_bytes` --
     // that declared length (from GridFS file metadata) can be stale or wrong.

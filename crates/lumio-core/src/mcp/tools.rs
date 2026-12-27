@@ -3,7 +3,7 @@
 //! read-only or production-labelled connection. Results are Relaxed Extended JSON text — friendlier
 //! for a model to read than the canonical form the app's own frontend uses.
 
-use super::redact::{first_redacted_field, first_redacted_in_pipeline, redact_document};
+use super::redact::{first_redacted_field, first_redacted_in_expression, first_redacted_in_pipeline, first_redacted_in_query, redact_document, redact_error};
 use crate::util::lock_recover;
 use crate::audit::{AuditEntry, AuditError, SOURCE_MCP};
 use crate::state::SessionMeta;
@@ -231,11 +231,20 @@ fn doc_array_arg(args: &Value, key: &str) -> Result<Vec<Document>, String> {
 /// Picks the target connection: by id or (case-insensitive) label, or the only one when omitted.
 pub fn resolve_session<'s>(sessions: &'s [ExposedSession], args: &Value) -> Result<&'s ExposedSession, String> {
     match args.get("connection").and_then(Value::as_str).filter(|s| !s.is_empty()) {
-        Some(want) => sessions
-            .iter()
-            .find(|s| s.id == want)
-            .or_else(|| sessions.iter().find(|s| s.label.eq_ignore_ascii_case(want)))
-            .ok_or_else(|| format!("no open connection named `{want}`; call list_connections")),
+        Some(want) => {
+            if let Some(s) = sessions.iter().find(|s| s.id == want) {
+                return Ok(s);
+            }
+            let named: Vec<&ExposedSession> = sessions.iter().filter(|s| s.label.eq_ignore_ascii_case(want)).collect();
+            match named.as_slice() {
+                [] => Err(format!("no open connection named `{want}`; call list_connections")),
+                [only] => Ok(only),
+                _ => Err(format!(
+                    "several open connections are named `{want}`; pass the id instead (one of: {})",
+                    named.iter().map(|s| s.id.as_str()).collect::<Vec<_>>().join(", ")
+                )),
+            }
+        }
         None => match sessions {
             [] => Err("no connection is open in LumioNG".into()),
             [only] => Ok(only),
@@ -392,7 +401,7 @@ pub async fn call_tool(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Result<St
     // Destination of a writing aggregate (`$out` / `$merge`): (op, namespace).
     let write_target: Mutex<Option<(&'static str, String)>> = Mutex::new(None);
     let mongo_err = |e: mongodb::error::Error| {
-        let text = e.to_string();
+        let text = redact_error(&e.to_string());
         *lock_recover(&audit_error) = Some(crate::error::AppError::from(e).audit_summary());
         text
     };
@@ -400,15 +409,16 @@ pub async fn call_tool(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Result<St
         *lock_recover(&audit_error) = Some(format!("Refused: {why}"));
         why
     };
+    let shown = |e: mongodb::error::Error| redact_error(&e.to_string());
     let run = async {
         match name {
             "list_databases" => {
-                let names = client.list_database_names().await.map_err(|e| e.to_string())?;
+                let names = client.list_database_names().await.map_err(shown)?;
                 Ok(render(&json!(names)))
             }
             "list_collections" => {
                 let db = client.database(str_arg(args, "database")?);
-                let specs: Vec<_> = db.list_collections().await.map_err(|e| e.to_string())?.try_collect().await.map_err(|e| e.to_string())?;
+                let specs: Vec<_> = db.list_collections().await.map_err(shown)?.try_collect().await.map_err(shown)?;
                 let list: Vec<Value> = specs
                     .into_iter()
                     .map(|s| json!({ "name": s.name, "type": format!("{:?}", s.collection_type).to_lowercase() }))
@@ -420,16 +430,17 @@ pub async fn call_tool(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Result<St
                 let filter = doc_arg(args, "filter")?.unwrap_or_default();
                 let sort = doc_arg(args, "sort")?;
                 refuse_redacted(ctx, [Some(&filter), sort.as_ref()])?;
+                let projection = projection_arg(ctx, args)?;
                 let limit = int_arg(args, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT)?;
                 let skip = int_arg(args, "skip", 0, 0, i64::MAX)?;
                 let opts = FindOptions::builder()
-                    .projection(doc_arg(args, "projection")?)
+                    .projection(projection)
                     .sort(sort)
                     .limit(limit)
                     .skip(skip as u64)
                     .max_time(OP_TIMEOUT)
                     .build();
-                let docs: Vec<Document> = coll.find(filter).with_options(opts).await.map_err(|e| e.to_string())?.try_collect().await.map_err(|e| e.to_string())?;
+                let docs: Vec<Document> = coll.find(filter).with_options(opts).await.map_err(shown)?.try_collect().await.map_err(shown)?;
                 Ok(render(&relaxed_redacted(docs, ctx.redact)))
             }
             "aggregate" => {
@@ -447,14 +458,14 @@ pub async fn call_tool(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Result<St
                     stages.push(doc! { "$limit": int_arg(args, "limit", DEFAULT_LIMIT, 1, MAX_LIMIT)? });
                 }
                 let opts = AggregateOptions::builder().max_time(OP_TIMEOUT).build();
-                let docs: Vec<Document> = coll.aggregate(stages).with_options(opts).await.map_err(&mongo_err)?.try_collect().await.map_err(&mongo_err)?;
+                let docs: Vec<Document> = coll.aggregate(stages).with_options(opts).await.map_err(mongo_err)?.try_collect().await.map_err(mongo_err)?;
                 Ok(render(&relaxed_redacted(docs, ctx.redact)))
             }
             "count_documents" => {
                 let coll = client.database(str_arg(args, "database")?).collection::<Document>(str_arg(args, "collection")?);
                 let filter = doc_arg(args, "filter")?.unwrap_or_default();
                 refuse_redacted(ctx, [Some(&filter)])?;
-                let n = coll.count_documents(filter).max_time(OP_TIMEOUT).await.map_err(|e| e.to_string())?;
+                let n = coll.count_documents(filter).max_time(OP_TIMEOUT).await.map_err(shown)?;
                 Ok(render(&json!({ "count": n })))
             }
             "collection_schema" => {
@@ -465,21 +476,26 @@ pub async fn call_tool(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Result<St
                     .aggregate(vec![doc! { "$sample": { "size": size } }])
                     .with_options(opts)
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(shown)?
                     .try_collect()
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(shown)?;
                 Ok(render(&schema_summary(&docs)))
             }
             "list_indexes" => {
-                let raw: Vec<Document> = client
+                let mut raw: Vec<Document> = client
                     .database(str_arg(args, "database")?)
                     .run_cursor_command(doc! { "listIndexes": str_arg(args, "collection")? })
                     .await
-                    .map_err(|e| e.to_string())?
+                    .map_err(shown)?
                     .try_collect()
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(shown)?;
+                for index in &mut raw {
+                    if let Some(Bson::Document(f)) = index.get_mut("partialFilterExpression") {
+                        *f = redact_document(std::mem::take(f), ctx.redact);
+                    }
+                }
                 Ok(render(&relaxed(raw)))
             }
             "explain" => {
@@ -499,7 +515,7 @@ pub async fn call_tool(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Result<St
                     if let Some(sort) = sort {
                         f.insert("sort", sort);
                     }
-                    if let Some(projection) = doc_arg(args, "projection")? {
+                    if let Some(projection) = projection_arg(ctx, args)? {
                         f.insert("projection", projection);
                     }
                     f
@@ -508,7 +524,7 @@ pub async fn call_tool(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Result<St
                     .database(str_arg(args, "database")?)
                     .run_command(doc! { "explain": inner, "verbosity": "queryPlanner" })
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(shown)?;
                 Ok(render(&plan_summary(&reply)))
             }
             "insert_documents" => {
@@ -520,7 +536,7 @@ pub async fn call_tool(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Result<St
                 if docs.is_empty() || docs.len() > MAX_INSERT {
                     return Err(format!("`documents` must hold 1 to {MAX_INSERT} documents"));
                 }
-                let res = coll.insert_many(docs).await.map_err(&mongo_err)?;
+                let res = coll.insert_many(docs).await.map_err(mongo_err)?;
                 count.store(res.inserted_ids.len() as u64, Ordering::Relaxed);
                 Ok(render(&json!({ "insertedCount": res.inserted_ids.len() })))
             }
@@ -538,8 +554,10 @@ pub async fn call_tool(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Result<St
                     ),
                     _ => return Err("`update` is required: an update document or a pipeline array".into()),
                 };
+                refuse_redacted(ctx, [Some(&filter)])?;
+                refuse_redacted_update(ctx, &update)?;
                 let res = if bool_arg(args, "many") { coll.update_many(filter, update).await } else { coll.update_one(filter, update).await }
-                    .map_err(&mongo_err)?;
+                    .map_err(mongo_err)?;
                 count.store(res.modified_count, Ordering::Relaxed);
                 Ok(render(&json!({ "matchedCount": res.matched_count, "modifiedCount": res.modified_count })))
             }
@@ -549,7 +567,8 @@ pub async fn call_tool(ctx: &ToolCtx<'_>, name: &str, args: &Value) -> Result<St
                 }
                 let coll = client.database(str_arg(args, "database")?).collection::<Document>(str_arg(args, "collection")?);
                 let filter = non_empty_filter(args)?;
-                let res = if bool_arg(args, "many") { coll.delete_many(filter).await } else { coll.delete_one(filter).await }.map_err(&mongo_err)?;
+                refuse_redacted(ctx, [Some(&filter)])?;
+                let res = if bool_arg(args, "many") { coll.delete_many(filter).await } else { coll.delete_one(filter).await }.map_err(mongo_err)?;
                 count.store(res.deleted_count, Ordering::Relaxed);
                 Ok(render(&json!({ "deletedCount": res.deleted_count })))
             }
@@ -604,17 +623,40 @@ fn audit_call(
 /// match password = …" would leak the very values redaction hides.
 fn refuse_redacted<'d>(ctx: &ToolCtx<'_>, docs: impl IntoIterator<Item = Option<&'d Document>>) -> Result<(), String> {
     for d in docs.into_iter().flatten() {
-        if let Some(field) = first_redacted_field(d, ctx.redact) {
-            return Err(format!("`{field}` is a redacted field; queries cannot filter or sort on it"));
+        if let Some(field) = first_redacted_in_query(d, ctx.redact) {
+            return Err(format!("`{field}` is or can read a redacted field; queries cannot use it"));
         }
     }
     Ok(())
 }
 
+/// `projection`, refused when it copies a redacted field to another name.
+fn projection_arg(ctx: &ToolCtx<'_>, args: &Value) -> Result<Option<Document>, String> {
+    let p = doc_arg(args, "projection")?;
+    match p.as_ref().and_then(|d| first_redacted_in_expression(d, ctx.redact)) {
+        Some(field) => Err(format!("`{field}` is or can read a redacted field; projections cannot copy it")),
+        None => Ok(p),
+    }
+}
+
+/// An update must not copy a redacted field to a readable name (`$rename`, or an update pipeline).
+fn refuse_redacted_update(ctx: &ToolCtx<'_>, update: &mongodb::options::UpdateModifications) -> Result<(), String> {
+    use mongodb::options::UpdateModifications as U;
+    let found = match update {
+        U::Document(d) => d.get_document("$rename").ok().and_then(|r| first_redacted_field(r, ctx.redact)),
+        U::Pipeline(stages) => stages.iter().find_map(|s| first_redacted_in_expression(s, ctx.redact)),
+        _ => None,
+    };
+    match found {
+        Some(field) => Err(format!("`{field}` is or can read a redacted field; updates cannot copy it")),
+        None => Ok(()),
+    }
+}
+
 /// Pipeline version of [`refuse_redacted`]: every stage, including field references like `"$password"`.
 fn refuse_redacted_pipeline(ctx: &ToolCtx<'_>, stages: &[Document]) -> Result<(), String> {
     match first_redacted_in_pipeline(stages, ctx.redact) {
-        Some(field) => Err(format!("`{field}` is a redacted field; pipelines cannot use it")),
+        Some(field) => Err(format!("`{field}` is or can read a redacted field; pipelines cannot use it")),
         None => Ok(()),
     }
 }

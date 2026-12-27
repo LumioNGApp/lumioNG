@@ -1,12 +1,13 @@
 //! Import a generic SQL dump into one MongoDB collection per table: `sql_import_preview` lists tables; `sql_import_commit` streams and inserts.
-use crate::services::import_export::{insert_batch, InsertMode};
+use crate::services::import_export::{insert_batch, InsertMode, Tally};
 use crate::error::AppError;
 use crate::sql_import::{
-    insert_table_ident, insert_values_rows, parse_one_statement, resolve_insert_columns,
-    resolve_target_collection, row_to_document, SqlSchemaAccumulator,
+    insert_problem, insert_table_ident, insert_values_rows, is_mysql_dump, read_statement, resolve_insert_columns,
+    resolve_target_collection, row_to_document, DumpStatement, SqlSchemaAccumulator, TableSchema,
 };
 use crate::sql_stream::SqlStatementReader;
-use crate::state::{AppState, CancelScope};
+use crate::state::AppState;
+use crate::text_file::open_text;
 use crate::value_infer::InferOptions;
 use mongodb::bson::Document;
 use sqlparser::ast::Statement;
@@ -16,9 +17,45 @@ use std::sync::atomic::Ordering;
 use crate::core::{State, Channel};
 use tokio::sync::mpsc;
 
-fn open_file(path: &str) -> Result<BufReader<std::fs::File>, AppError> {
-    let file = std::fs::File::open(path).map_err(AppError::io)?;
-    Ok(BufReader::new(file))
+/// The statements of a dump file, its SQL flavour told from the first 64 KB.
+struct Dump {
+    scanner: SqlStatementReader<BufReader<std::fs::File>>,
+    mysql: bool,
+}
+
+impl Dump {
+    fn open(path: &str) -> Result<Dump, AppError> {
+        use std::io::Read;
+        let mut head = Vec::new();
+        open_text(path)?.take(64 * 1024).read_to_end(&mut head).map_err(AppError::io)?;
+        let mysql = is_mysql_dump(&head);
+        Ok(Dump { scanner: SqlStatementReader::new(open_text(path)?).mysql(mysql), mysql })
+    }
+
+    fn next(&mut self) -> Result<Option<DumpStatement>, AppError> {
+        let text = self.scanner.next_statement().map_err(AppError::Parse)?;
+        Ok(text.map(|t| read_statement(&t, self.scanner.lossy, self.mysql)))
+    }
+}
+
+/// The tables and the columns of each.
+type DumpSchema = (Vec<TableSchema>, HashMap<String, Vec<String>>);
+
+/// Scans the whole file for its tables, their columns and row counts.
+fn scan_schema(path: &str, sample_types: bool) -> Result<DumpSchema, AppError> {
+    let mut acc = SqlSchemaAccumulator::new(sample_types, InferOptions { parse_json_like: true, infer_scalars: true });
+    let mut dump = Dump::open(path)?;
+    while let Some(stmt) = dump.next()? {
+        acc.add(&stmt);
+    }
+    Ok(acc.finish())
+}
+
+/// What the scanning thread hands to the import.
+enum SqlItem {
+    Rows(String, Vec<Document>),
+    /// A statement or row of this table that could not be read, and why.
+    Unreadable(String, String),
 }
 
 #[derive(serde::Serialize)]
@@ -34,20 +71,12 @@ pub struct SqlTablePreview {
     pub table: String,
     pub columns: Vec<SqlColumnPreview>,
     pub row_count: u64,
+    /// Statements with rows for this table that cannot be read (they count as failed on import).
+    pub unreadable: u64,
 }
 pub async fn sql_import_preview(path: String) -> Result<Vec<SqlTablePreview>, AppError> {
     tokio::task::spawn_blocking(move || -> Result<_, AppError> {
-        let reader = open_file(&path)?;
-        let opts = InferOptions { parse_json_like: true, infer_scalars: true };
-        let mut acc = SqlSchemaAccumulator::new(true, opts);
-        let mut scanner = SqlStatementReader::new(reader);
-        while let Some(text) = scanner.next_statement().map_err(AppError::Parse)? {
-            // A statement that fails to parse is skipped, not fatal; a scanner-level structural failure still propagates via `next_statement()`'s `?`.
-            if let Ok(stmt) = parse_one_statement(&text) {
-                acc.add_statement(&stmt);
-            }
-        }
-        let (schemas, _) = acc.finish();
+        let (schemas, _) = scan_schema(&path, true)?;
         let previews = schemas
             .into_iter()
             .map(|t| {
@@ -57,7 +86,7 @@ pub async fn sql_import_preview(path: String) -> Result<Vec<SqlTablePreview>, Ap
                     .zip(t.column_types)
                     .map(|(name, inferred_type)| SqlColumnPreview { name, inferred_type })
                     .collect();
-                SqlTablePreview { table: t.name, columns, row_count: t.row_count }
+                SqlTablePreview { table: t.name, columns, row_count: t.row_count, unreadable: t.unreadable }
             })
             .collect();
         Ok(previews)
@@ -103,46 +132,64 @@ fn spawn_sql_producer(
     tables: Vec<String>,
     columns_by_table: HashMap<String, Vec<String>>,
     infer_opts: InferOptions,
-) -> mpsc::Receiver<Result<(String, Vec<Document>), AppError>> {
+) -> mpsc::Receiver<Result<SqlItem, AppError>> {
     let (tx, rx) = mpsc::channel(2);
     tokio::task::spawn_blocking(move || {
-        let reader = match open_file(&path) {
-            Ok(r) => r,
+        let mut dump = match Dump::open(&path) {
+            Ok(d) => d,
             Err(e) => {
                 let _ = tx.blocking_send(Err(e));
                 return;
             }
         };
-        let mut scanner = SqlStatementReader::new(reader);
         let mut buffers: HashMap<String, Vec<Document>> = HashMap::new();
         let mut buffered_total: usize = 0;
         loop {
-            let text = match scanner.next_statement() {
-                Ok(Some(t)) => t,
+            let stmt = match dump.next() {
+                Ok(Some(s)) => s,
                 Ok(None) => break,
                 Err(e) => {
-                    let _ = tx.blocking_send(Err(AppError::Parse(e)));
+                    let _ = tx.blocking_send(Err(e));
                     return;
                 }
             };
-            let Ok(Statement::Insert(insert)) = parse_one_statement(&text) else { continue };
-            let table = insert_table_ident(&insert);
+            let (table, problem) = match &stmt {
+                DumpStatement::Unreadable { table, reason } => (table.clone(), Some(reason.clone())),
+                DumpStatement::Parsed(s) => match &**s {
+                    Statement::Insert(i) => (insert_table_ident(i), insert_problem(i, &resolve_insert_columns(i, &columns_by_table)).map(str::to_string)),
+                    _ => continue,
+                },
+                DumpStatement::Other => continue,
+            };
             if !tables.contains(&table) {
                 continue;
             }
-            let cols = resolve_insert_columns(&insert, &columns_by_table);
-            if cols.is_empty() {
+            if let Some(reason) = problem {
+                if tx.blocking_send(Ok(SqlItem::Unreadable(table, reason))).is_err() {
+                    return;
+                }
                 continue;
             }
+            let DumpStatement::Parsed(stmt) = stmt else { continue };
+            let Statement::Insert(insert) = *stmt else { continue };
+            let cols = resolve_insert_columns(&insert, &columns_by_table);
             let Some(rows) = insert_values_rows(&insert) else { continue };
             let buffer = buffers.entry(table.clone()).or_default();
             for row in rows {
-                buffer.push(row_to_document(&cols, row, &infer_opts));
+                match row_to_document(&cols, row, &infer_opts) {
+                    Ok(d) => buffer.push(d),
+                    Err(reason) => {
+                        if tx.blocking_send(Ok(SqlItem::Unreadable(table.clone(), reason))).is_err() {
+                            return;
+                        }
+                        continue;
+                    }
+                }
                 buffered_total += 1;
                 if buffer.len() >= SQL_IMPORT_BATCH {
                     let batch = std::mem::take(buffer);
                     buffered_total -= batch.len();
-                    if tx.blocking_send(Ok((table.clone(), batch))).is_err() {
+                    if tx.blocking_send(Ok(SqlItem::Rows(table.clone(), batch))).is_err() {
                         return; // consumer dropped rx (StopOnFirstError-style early exit)
                     }
                 }
@@ -163,7 +210,7 @@ fn spawn_sql_producer(
                     let Some(buf) = buffers.get_mut(&buffered_table) else { continue };
                     let batch = std::mem::take(buf);
                     buffered_total -= batch.len();
-                    if tx.blocking_send(Ok((buffered_table, batch))).is_err() {
+                    if tx.blocking_send(Ok(SqlItem::Rows(buffered_table, batch))).is_err() {
                         return;
                     }
                 }
@@ -171,18 +218,13 @@ fn spawn_sql_producer(
         }
         for (table, batch) in buffers {
             if !batch.is_empty() {
-                let _ = tx.blocking_send(Ok((table, batch)));
+                let _ = tx.blocking_send(Ok(SqlItem::Rows(table, batch)));
             }
         }
     });
     rx
 }
 
-/// Requests cancellation of an in-flight `sql_import_commit` on this session.
-pub async fn cancel_import(session_id: String, state: State<'_, AppState>) -> Result<(), AppError> {
-    state.request_cancel(&session_id, CancelScope::Job).await;
-    Ok(())
-}
 pub async fn sql_import_commit(
     session_id: String,
     db: String,
@@ -194,22 +236,13 @@ pub async fn sql_import_commit(
     state: State<'_, AppState>,
 ) -> Result<SqlImportCommitResult, AppError> {
     state.ensure_writable(&session_id).await?;
-    let cancel = state.begin_cancel(&session_id, CancelScope::Job).await;
+    let cancel = crate::state::run_cancel();
 
     state
         .audited(&session_id, crate::audit::SOURCE_IMPORT, "sql_import", &db.clone(), None, |r: &SqlImportCommitResult| Some(r.tables.iter().map(|t| t.inserted).sum()), async {
         let schema_path = path.clone();
         let (schemas, columns_by_table) = tokio::task::spawn_blocking(move || -> Result<_, AppError> {
-            let reader = open_file(&schema_path)?;
-            let opts = InferOptions { parse_json_like: true, infer_scalars: true };
-            let mut acc = SqlSchemaAccumulator::new(false, opts);
-            let mut scanner = SqlStatementReader::new(reader);
-            while let Some(text) = scanner.next_statement().map_err(AppError::Parse)? {
-                if let Ok(stmt) = parse_one_statement(&text) {
-                    acc.add_statement(&stmt);
-                }
-            }
-            Ok(acc.finish())
+            scan_schema(&schema_path, false)
         })
         .await
         .map_err(AppError::io)??;
@@ -223,8 +256,8 @@ pub async fn sql_import_commit(
         let infer_opts = InferOptions { parse_json_like: true, infer_scalars: true };
 
         let mut rx = spawn_sql_producer(path, tables, columns_by_table, infer_opts);
-        let mut inserted_by_table: HashMap<String, u64> = HashMap::new();
-        let mut errors_by_table: HashMap<String, Vec<String>> = HashMap::new();
+        // Per table: its counts and the rows read so far.
+        let mut tallies: HashMap<String, (Tally, usize)> = HashMap::new();
         let mut cancelled = false;
 
         while let Some(msg) = rx.recv().await {
@@ -232,18 +265,22 @@ pub async fn sql_import_commit(
                 cancelled = true;
                 break; // dropping rx here signals spawn_sql_producer's blocking_send to stop, same as `stop` below
             }
-            let (table, batch) = msg?;
+            let (table, batch) = match msg? {
+                SqlItem::Rows(table, batch) => (table, batch),
+                SqlItem::Unreadable(table, reason) => {
+                    tallies.entry(table).or_default().0.fail(format!("skipped: {reason}"));
+                    continue;
+                }
+            };
             let coll_name = resolve_target_collection(&table, target_coll.as_deref());
             let collection = client.database(&db).collection::<Document>(&coll_name);
             let total = *totals.get(&table).unwrap_or(&0);
 
-            let inserted_entry = inserted_by_table.entry(table.clone()).or_insert(0);
-            let errors_entry = errors_by_table.entry(table.clone()).or_default();
-            let start = (*inserted_entry + errors_entry.len() as u64) as usize;
-            let raw_idx: Vec<usize> = (start..start + batch.len()).collect();
-            let stop = insert_batch(&collection, batch, &raw_idx, insert_mode, inserted_entry, errors_entry).await;
-            let done = (*inserted_entry + errors_entry.len() as u64).min(total);
-            let _ = on_progress.send(SqlImportProgress { table: table.clone(), done, total });
+            let (tally, read) = tallies.entry(table.clone()).or_default();
+            let raw_idx: Vec<usize> = (*read..*read + batch.len()).collect();
+            *read += batch.len();
+            let stop = insert_batch(&collection, batch, &raw_idx, insert_mode, tally).await;
+            let _ = on_progress.send(SqlImportProgress { table: table.clone(), done: (*read as u64).min(total), total });
             if stop {
                 break; // dropping rx here signals spawn_sql_producer's blocking_send to stop
             }
@@ -252,11 +289,8 @@ pub async fn sql_import_commit(
         let tables = order
             .into_iter()
             .map(|table| {
-                let inserted = inserted_by_table.remove(&table).unwrap_or(0);
-                let mut errors = errors_by_table.remove(&table).unwrap_or_default();
-                let failed = errors.len() as u64;
-                errors.truncate(5);
-                SqlImportTableResult { table, inserted, failed, errors }
+                let r = tallies.remove(&table).unwrap_or_default().0.into_result();
+                SqlImportTableResult { table, inserted: r.inserted, failed: r.failed, errors: r.errors }
             })
             .collect();
         Ok(SqlImportCommitResult { tables, cancelled })
@@ -293,7 +327,7 @@ mod tests {
         let mut messages = 0;
         let mut total_docs = 0;
         while let Some(msg) = rx.recv().await {
-            let (table, batch) = msg.unwrap();
+            let SqlItem::Rows(table, batch) = msg.unwrap() else { panic!("unreadable") };
             assert_eq!(table, "t");
             messages += 1;
             total_docs += batch.len();
@@ -301,6 +335,32 @@ mod tests {
         assert_eq!(total_docs, 5);
         assert_eq!(messages, 1, "5 single-row INSERT statements should coalesce into 1 batch, not 5 round trips");
 
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[tokio::test]
+    async fn a_mysqldump_with_escaped_quotes_is_read_and_bad_statements_are_reported() {
+        let dir = std::env::temp_dir().join("lumiong_test_sql_mysqldump");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dump.sql").to_string_lossy().to_string();
+        let sql = r"-- MySQL dump 10.13
+CREATE TABLE `t` (`a` text) ENGINE=InnoDB;
+INSERT INTO `t` VALUES ('it\'s; one'),('two');
+INSERT INTO `t` VALUES ((('broken';
+INSERT INTO `t` VALUES ('three');
+";
+        std::fs::write(&path, sql).unwrap();
+        let (schemas, cols) = scan_schema(&path, false).unwrap();
+        assert_eq!((schemas[0].row_count, schemas[0].unreadable), (3, 1));
+        let mut rx = spawn_sql_producer(path.clone(), vec!["t".into()], cols, InferOptions { parse_json_like: true, infer_scalars: true });
+        let (mut values, mut bad) = (Vec::new(), 0);
+        while let Some(m) = rx.recv().await {
+            match m.unwrap() {
+                SqlItem::Rows(_, docs) => values.extend(docs.iter().map(|d| d.get_str("a").unwrap().to_string())),
+                SqlItem::Unreadable(..) => bad += 1,
+            }
+        }
+        assert_eq!((values, bad), (vec!["it's; one".to_string(), "two".into(), "three".into()], 1));
         let _ = std::fs::remove_file(&path);
     }
 
@@ -348,7 +408,7 @@ mod tests {
         let mut total_docs = 0;
         let mut t0_values: Vec<i64> = Vec::new();
         while let Some(msg) = rx.recv().await {
-            let (table, batch) = msg.unwrap();
+            let SqlItem::Rows(table, batch) = msg.unwrap() else { panic!("unreadable") };
             messages += 1;
             total_docs += batch.len();
             if table == "t0" {

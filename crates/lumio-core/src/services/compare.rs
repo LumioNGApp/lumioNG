@@ -210,8 +210,11 @@ impl CompareState {
     }
 
     fn dispose(&self, compare_id: &str) {
+        // A sync still running for the closed tab stops too.
+        if let Some(f) = lock(&self.cancels).remove(compare_id) {
+            f.store(true, Ordering::Relaxed);
+        }
         lock(&self.results).remove(compare_id);
-        lock(&self.cancels).remove(compare_id);
     }
 
     /// Drops results and dry runs that involve a closed session.
@@ -440,6 +443,8 @@ pub async fn compare_page_run(state: &AppState, compare_id: &str, kind: DiffKind
 struct MongoSink<'a> {
     state: &'a AppState,
     coll: mongodb::Collection<Document>,
+    source: mongodb::Collection<Document>,
+    key: String,
     ns: String,
     label: String,
     environment: String,
@@ -471,6 +476,18 @@ impl MongoSink<'_> {
 }
 
 impl SyncSink for MongoSink<'_> {
+    async fn present(&mut self, in_source: bool, keys: Vec<Bson>) -> Result<Vec<Bson>, AppError> {
+        let coll = if in_source { &self.source } else { &self.coll };
+        let mut only_key = Document::new();
+        only_key.insert(self.key.as_str(), 1);
+        let mut found = coll.find(in_filter(&self.key, &keys)).projection(only_key).collation(simple()).await?;
+        let mut out = Vec::new();
+        while let Some(d) = found.next().await {
+            out.push(key_of(&d?, &self.key)?);
+        }
+        Ok(out)
+    }
+
     async fn insert(&mut self, docs: Vec<Document>) -> Result<BatchOutcome, AppError> {
         let n = docs.len() as u64;
         match self.coll.insert_many(docs).ordered(false).await {
@@ -572,7 +589,7 @@ pub async fn sync_run(
     // Environment and read-only come from Rust's own session record, never from the caller.
     let meta = state.meta(&to.session_id).await?;
     check_target(&meta, dry_run, confirmed)?;
-    data_client(state, &from.session_id).await?;
+    let source = data_client(state, &from.session_id).await?;
     let limits = if dry_run { None } else { Some(state.compare.take_dry_run(&plan, Instant::now())?) };
     let cancel = state.compare.begin_cancel(compare_id);
     let total = estimate_total(state, from, to, &filter).await;
@@ -582,12 +599,14 @@ pub async fn sync_run(
     let mut sink = MongoSink {
         state,
         coll: client.database(&to.db).collection::<Document>(&to.coll),
+        source: source.database(&from.db).collection::<Document>(&from.coll),
+        key: key.clone(),
         ns: to.ns(),
         label: meta.label.clone(),
         environment: meta.environment.clone(),
     };
     let mut last = 0;
-    let report = run_sync(join, plan.flags(), key == "_id", dry_run, limits, &mut sink, |read, written| {
+    let report = run_sync(join, plan.flags(), !filter.is_empty(), dry_run, limits, &mut sink, |read, written| {
         if read / PROGRESS_EVERY != last {
             last = read / PROGRESS_EVERY;
             progress(CompareProgress { read, total, written });
@@ -666,7 +685,6 @@ mod tests {
     }
 
     use super::*;
-    use crate::state::CancelScope;
     use mongodb::Client;
 
     fn ns(session: &str, coll: &str) -> NsRef {
@@ -771,19 +789,12 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compare_cancel_flags_are_per_compare_and_leave_session_jobs_alone() {
+    async fn compare_cancel_flags_are_per_compare() {
         let state = state_with(&[("s1", "dev", false), ("s2", "dev", false)]).await;
-        // An export on s1 has a pending cancel; starting and cancelling a compare must not reset or set it.
-        state.request_cancel("s1", CancelScope::Job).await;
-        let other_job = state.cancel_flag("s2", CancelScope::Job).await;
         let f1 = state.compare.begin_cancel("t1");
         let f2 = state.compare.begin_cancel("t2");
         state.compare.request_cancel("t1");
         assert!(f1.load(Ordering::Relaxed) && !f2.load(Ordering::Relaxed));
-        assert!(!other_job.load(Ordering::Relaxed));
-        // A compare that starts (and fails to reach the server) leaves the export's cancel pending.
-        let _ = compare_run(&state, "t2", ns("s1", "a"), ns("s2", "a"), "_id", None, &[], |_| {}).await;
-        assert!(state.cancel_flag("s1", CancelScope::Job).await.load(Ordering::Relaxed));
         // A new run gets a fresh flag.
         assert!(!state.compare.begin_cancel("t1").load(Ordering::Relaxed));
     }
@@ -920,11 +931,6 @@ mod tests {
         assert!(audit.iter().all(|e| e.source == "sync" && e.ns == "lumio_sync_test.dst" && e.ok));
         assert_eq!(audit.iter().filter_map(|e| e.count).sum::<u64>(), 1001 + 15 + 500);
 
-        // An export's pending cancel on either session survives a compare (per-compare flags).
-        state.request_cancel("a", crate::state::CancelScope::Job).await;
-        compare_run(&state, "t1", p.src.clone(), p.dst.clone(), "_id", None, &p.ignore_fields, |_| {}).await.unwrap();
-        assert!(state.cancel_flag("a", crate::state::CancelScope::Job).await.load(Ordering::Relaxed));
-
         // _id int vs long on the two sides: reported as a type change, never replaced.
         src.insert_one(doc! { "_id": 5000_i32, "v": 1 }).await.unwrap();
         dst.insert_one(doc! { "_id": 5000_i64, "v": 2 }).await.unwrap();
@@ -936,6 +942,18 @@ mod tests {
         assert_eq!(dst.find_one(doc! { "_id": 5000 }).await.unwrap().unwrap().get_i32("v").unwrap(), 2);
         src.delete_one(doc! { "_id": 5000 }).await.unwrap();
         dst.delete_one(doc! { "_id": 5000 }).await.unwrap();
+
+        // A filtered sync leaves alone what the other side holds outside the filter.
+        let (fs, fd) = (db.collection::<Document>("f_src"), db.collection::<Document>("f_dst"));
+        fs.insert_many([doc! { "_id": 1, "on": false }, doc! { "_id": 2, "on": true }, doc! { "_id": 3, "on": true }]).await.unwrap();
+        fd.insert_many([doc! { "_id": 1, "on": true }, doc! { "_id": 2, "on": false }, doc! { "_id": 4, "on": true }]).await.unwrap();
+        let side = |coll: &str, sid: &str| NsRef { session_id: sid.into(), db: "lumio_sync_test".into(), coll: coll.into() };
+        let f = SyncPlan { src: side("f_src", "a"), dst: side("f_dst", "b"), filter: Some(r#"{"on":true}"#.into()), ignore_fields: vec![], ..p.clone() };
+        let dry = sync_run(&state, "t1", f.clone(), true, false, |_| {}).await.unwrap();
+        assert_eq!(dry.planned, SyncCounts { insert: 1, replace: 0, delete: 1 });
+        let real = sync_run(&state, "t1", f, false, true, |_| {}).await.unwrap();
+        assert_eq!((real.applied.clone(), real.failed), (dry.planned, 0));
+        assert_eq!(fd.distinct("_id", doc! {}).await.unwrap(), vec![Bson::Int32(1), Bson::Int32(2), Bson::Int32(3)]);
 
         // The dry run bounds the change: the source shrinks after it, so more deletes than announced are refused.
         dst.insert_many((10_000..10_003).map(|i| doc! { "_id": i })).await.unwrap();

@@ -5,19 +5,36 @@ use mongodb::bson::{Bson, Document};
 use std::collections::{HashMap, HashSet};
 use std::io::{self, Write};
 
+/// How identifiers and strings are quoted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SqlDialect {
+    /// `"name"`: PostgreSQL, SQLite, SQL Server.
+    #[default]
+    Ansi,
+    /// Backticks, and backslashes escaped: MySQL, MariaDB.
+    MySql,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SqlColType {
     Integer,
     Real,
+    /// Decimal128 seen: a double would round it.
+    Decimal,
     Boolean,
     Text,
 }
 
 impl SqlColType {
-    fn as_sql(self) -> &'static str {
+    /// INTEGER and REAL are 32-bit on most servers; MySQL's TEXT stops at 64 KB.
+    fn as_sql(self, dialect: SqlDialect) -> &'static str {
         match self {
-            SqlColType::Integer => "INTEGER",
-            SqlColType::Real => "REAL",
+            SqlColType::Real if dialect == SqlDialect::MySql => "DOUBLE",
+            SqlColType::Text if dialect == SqlDialect::MySql => "LONGTEXT",
+            SqlColType::Decimal if dialect == SqlDialect::MySql => "DECIMAL(65,30)",
+            SqlColType::Integer => "BIGINT",
+            SqlColType::Real => "DOUBLE PRECISION",
+            SqlColType::Decimal => "NUMERIC",
             SqlColType::Boolean => "BOOLEAN",
             SqlColType::Text => "TEXT",
         }
@@ -30,17 +47,18 @@ struct TypeFlags {
     bool_: bool,
     other: bool,
     float: bool,
+    decimal: bool,
 }
 
 impl TypeFlags {
-    /// Any non-number/bool value, or a column mixing numbers and booleans, is TEXT; else bool wins over number; REAL only if a float was seen.
+    /// Any non-number/bool value, or a column mixing numbers and booleans, is TEXT; else bool wins over number; a decimal wins over a double, a double over an integer.
     fn finalize(self) -> SqlColType {
         if self.other || (self.number && self.bool_) {
             SqlColType::Text
         } else if self.bool_ {
             SqlColType::Boolean
         } else if self.number {
-            if self.float { SqlColType::Real } else { SqlColType::Integer }
+            if self.decimal { SqlColType::Decimal } else if self.float { SqlColType::Real } else { SqlColType::Integer }
         } else {
             SqlColType::Text
         }
@@ -72,9 +90,13 @@ impl SqlSchemaAccumulator {
             match v {
                 Bson::Boolean(_) => f.bool_ = true,
                 Bson::Int32(_) | Bson::Int64(_) => f.number = true,
-                Bson::Double(_) | Bson::Decimal128(_) => {
+                Bson::Double(_) => {
                     f.number = true;
                     f.float = true;
+                }
+                Bson::Decimal128(_) => {
+                    f.number = true;
+                    f.decimal = true;
                 }
                 _ => f.other = true,
             }
@@ -96,27 +118,44 @@ impl SqlSchemaAccumulator {
 }
 
 /// Quotes a SQL identifier (table/column name) -- port of `quoteIdent`.
-pub fn quote_ident(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
-}
-
-/// Escapes a single-quoted SQL string literal's body -- port of `escapeSqlString`.
-pub fn escape_sql_string(s: &str) -> String {
-    s.replace('\'', "''")
-}
-
-/// `s` matches `^-?\d+(\.\d+)?$` — mostly matters for Decimal128, whose text can be "NaN"/"Infinity"/exponential notation.
-fn is_clean_signed_decimal(s: &str) -> bool {
-    let body = s.strip_prefix('-').unwrap_or(s);
-    match body.split_once('.') {
-        None => !body.is_empty() && body.bytes().all(|b| b.is_ascii_digit()),
-        Some((int_part, frac_part)) => {
-            !int_part.is_empty()
-                && !frac_part.is_empty()
-                && int_part.bytes().all(|b| b.is_ascii_digit())
-                && frac_part.bytes().all(|b| b.is_ascii_digit())
-        }
+pub fn quote_ident(name: &str, dialect: SqlDialect) -> String {
+    match dialect {
+        SqlDialect::Ansi => format!("\"{}\"", name.replace('"', "\"\"")),
+        SqlDialect::MySql => format!("`{}`", name.replace('`', "``")),
     }
+}
+
+/// Escapes a single-quoted SQL string literal's body -- port of `escapeSqlString`; MySQL also reads `\` as an escape.
+pub fn escape_sql_string(s: &str, dialect: SqlDialect) -> String {
+    let s = s.replace('\'', "''");
+    match dialect {
+        SqlDialect::Ansi => s,
+        SqlDialect::MySql => s.replace('\\', "\\\\"),
+    }
+}
+
+/// A decimal number written without an exponent (`1E-8` → `0.00000001`); `None` for NaN and infinity.
+fn plain_decimal(s: &str) -> Option<String> {
+    let (sign, body) = s.strip_prefix('-').map_or(("", s), |b| ("-", b));
+    let (mantissa, exp) = match body.split_once(['E', 'e']) {
+        Some((m, e)) => (m, e.parse::<i64>().ok()?),
+        None => (body, 0),
+    };
+    let (int, frac) = mantissa.split_once('.').unwrap_or((mantissa, ""));
+    if int.is_empty() || !int.bytes().chain(frac.bytes()).all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let digits = format!("{int}{frac}");
+    let point = int.len() as i64 + exp;
+    let len = digits.len() as i64;
+    Some(if point <= 0 {
+        format!("{sign}0.{}{digits}", "0".repeat(point.unsigned_abs() as usize))
+    } else if point >= len {
+        format!("{sign}{digits}{}", "0".repeat((point - len) as usize))
+    } else {
+        let (a, b) = digits.split_at(point as usize);
+        format!("{sign}{a}.{b}")
+    })
 }
 
 /// Formats a finite f64 the way JS's `String(number)` would for typical magnitudes; `-0.0` is normalized to `"0"`.
@@ -129,8 +168,8 @@ fn format_js_double(f: f64) -> String {
 }
 
 /// SQL literal for one cell: `None`/`Null` -> `NULL`; bool -> `TRUE`/`FALSE`; finite double -> JS-`String()`-formatted;
-/// int/long/decimal -> exact digits if clean else `NULL`; everything else -> quoted, escaped text.
-pub fn sql_literal(v: Option<&Bson>) -> String {
+/// int/long/decimal -> exact digits, `NULL` for NaN and infinity; everything else -> quoted, escaped text.
+pub fn sql_literal(v: Option<&Bson>, dialect: SqlDialect) -> String {
     match v {
         None | Some(Bson::Null) => "NULL".to_string(),
         Some(Bson::Boolean(b)) => if *b { "TRUE" } else { "FALSE" }.to_string(),
@@ -139,11 +178,11 @@ pub fn sql_literal(v: Option<&Bson>) -> String {
         }
         Some(b @ (Bson::Int32(_) | Bson::Int64(_) | Bson::Decimal128(_))) => {
             let (_, display) = describe_bson(b);
-            if is_clean_signed_decimal(&display) { display } else { "NULL".to_string() }
+            plain_decimal(&display).unwrap_or_else(|| "NULL".to_string())
         }
         Some(b) => {
             let (_, display) = describe_bson(b);
-            format!("'{}'", escape_sql_string(&display))
+            format!("'{}'", escape_sql_string(&display, dialect))
         }
     }
 }
@@ -154,13 +193,14 @@ pub fn write_create_table<W: Write>(
     table: &str,
     columns: &[String],
     types: &HashMap<String, SqlColType>,
+    dialect: SqlDialect,
 ) -> io::Result<()> {
-    let table_q = quote_ident(table);
+    let table_q = quote_ident(table, dialect);
     let create_cols = columns
         .iter()
         .map(|c| {
-            let ty = types.get(c).copied().unwrap_or(SqlColType::Text).as_sql();
-            format!("  {} {ty}", quote_ident(c))
+            let ty = types.get(c).copied().unwrap_or(SqlColType::Text).as_sql(dialect);
+            format!("  {} {ty}", quote_ident(c, dialect))
         })
         .collect::<Vec<_>>()
         .join(",\n");
@@ -174,13 +214,14 @@ pub fn write_insert<W: Write>(
     columns: &[String],
     doc: &Document,
     first: bool,
+    dialect: SqlDialect,
 ) -> io::Result<()> {
     if !first {
         w.write_all(b"\n")?;
     }
-    let table_q = quote_ident(table);
-    let col_list = columns.iter().map(|c| quote_ident(c)).collect::<Vec<_>>().join(", ");
-    let values = columns.iter().map(|c| sql_literal(doc.get(c))).collect::<Vec<_>>().join(", ");
+    let table_q = quote_ident(table, dialect);
+    let col_list = columns.iter().map(|c| quote_ident(c, dialect)).collect::<Vec<_>>().join(", ");
+    let values = columns.iter().map(|c| sql_literal(doc.get(c), dialect)).collect::<Vec<_>>().join(", ");
     write!(w, "INSERT INTO {table_q} ({col_list}) VALUES ({values});")
 }
 
@@ -191,64 +232,64 @@ mod tests {
 
     #[test]
     fn quote_ident_wraps_and_escapes_inner_quotes() {
-        assert_eq!(quote_ident("users"), "\"users\"");
-        assert_eq!(quote_ident("a\"b"), "\"a\"\"b\"");
+        assert_eq!(quote_ident("users", SqlDialect::Ansi), "\"users\"");
+        assert_eq!(quote_ident("a\"b", SqlDialect::Ansi), "\"a\"\"b\"");
     }
 
     #[test]
     fn escape_sql_string_doubles_embedded_single_quotes() {
-        assert_eq!(escape_sql_string("O'Brien"), "O''Brien");
-        assert_eq!(escape_sql_string("hello"), "hello");
+        assert_eq!(escape_sql_string("O'Brien", SqlDialect::Ansi), "O''Brien");
+        assert_eq!(escape_sql_string("hello", SqlDialect::Ansi), "hello");
     }
 
     #[test]
     fn sql_literal_null_and_missing() {
-        assert_eq!(sql_literal(None), "NULL");
-        assert_eq!(sql_literal(Some(&Bson::Null)), "NULL");
+        assert_eq!(sql_literal(None, SqlDialect::Ansi), "NULL");
+        assert_eq!(sql_literal(Some(&Bson::Null), SqlDialect::Ansi), "NULL");
     }
 
     #[test]
     fn sql_literal_boolean() {
-        assert_eq!(sql_literal(Some(&Bson::Boolean(true))), "TRUE");
-        assert_eq!(sql_literal(Some(&Bson::Boolean(false))), "FALSE");
+        assert_eq!(sql_literal(Some(&Bson::Boolean(true)), SqlDialect::Ansi), "TRUE");
+        assert_eq!(sql_literal(Some(&Bson::Boolean(false)), SqlDialect::Ansi), "FALSE");
     }
 
     #[test]
     fn sql_literal_numeric_wrapper_is_bare_digits() {
-        assert_eq!(sql_literal(Some(&Bson::Int32(5))), "5");
-        assert_eq!(sql_literal(Some(&Bson::Double(3.14))), "3.14");
+        assert_eq!(sql_literal(Some(&Bson::Int32(5)), SqlDialect::Ansi), "5");
+        assert_eq!(sql_literal(Some(&Bson::Double(3.14)), SqlDialect::Ansi), "3.14");
     }
 
     #[test]
     fn sql_literal_whole_number_double_has_no_trailing_dot_zero() {
         // Unlike describe_bson's canonical text (forces "2.0"), sql_literal drops the trailing ".0" (JS Number()/String() semantics).
-        assert_eq!(sql_literal(Some(&Bson::Double(2.0))), "2");
+        assert_eq!(sql_literal(Some(&Bson::Double(2.0)), SqlDialect::Ansi), "2");
     }
 
     #[test]
     fn sql_literal_non_finite_double_is_null() {
-        assert_eq!(sql_literal(Some(&Bson::Double(f64::NAN))), "NULL");
-        assert_eq!(sql_literal(Some(&Bson::Double(f64::INFINITY))), "NULL");
+        assert_eq!(sql_literal(Some(&Bson::Double(f64::NAN)), SqlDialect::Ansi), "NULL");
+        assert_eq!(sql_literal(Some(&Bson::Double(f64::INFINITY)), SqlDialect::Ansi), "NULL");
     }
 
     #[test]
     fn sql_literal_long_and_decimal_outside_safe_integer_range_keep_exact_digits() {
-        assert_eq!(sql_literal(Some(&Bson::Int64(9_223_372_036_854_775_807))), "9223372036854775807");
+        assert_eq!(sql_literal(Some(&Bson::Int64(9_223_372_036_854_775_807)), SqlDialect::Ansi), "9223372036854775807");
         use mongodb::bson::Decimal128;
         use std::str::FromStr;
         let d = Decimal128::from_str("123456789012345678901234.5").unwrap();
-        assert_eq!(sql_literal(Some(&Bson::Decimal128(d))), "123456789012345678901234.5");
+        assert_eq!(sql_literal(Some(&Bson::Decimal128(d)), SqlDialect::Ansi), "123456789012345678901234.5");
     }
 
     #[test]
     fn sql_literal_string_is_quoted_and_escaped() {
-        assert_eq!(sql_literal(Some(&Bson::String("O'Brien".into()))), "'O''Brien'");
+        assert_eq!(sql_literal(Some(&Bson::String("O'Brien".into())), SqlDialect::Ansi), "'O''Brien'");
     }
 
     #[test]
     fn sql_literal_object_and_array_are_quoted_full_json_text() {
-        assert_eq!(sql_literal(Some(&Bson::Document(doc! { "a": 1i32 }))), "'{\"a\":{\"$numberInt\":\"1\"}}'");
-        assert_eq!(sql_literal(Some(&Bson::Array(vec![Bson::Int32(1)]))), "'[{\"$numberInt\":\"1\"}]'");
+        assert_eq!(sql_literal(Some(&Bson::Document(doc! { "a": 1i32 })), SqlDialect::Ansi), "'{\"a\":{\"$numberInt\":\"1\"}}'");
+        assert_eq!(sql_literal(Some(&Bson::Array(vec![Bson::Int32(1)])), SqlDialect::Ansi), "'[{\"$numberInt\":\"1\"}]'");
     }
 
     #[test]
@@ -310,9 +351,9 @@ mod tests {
         assert_eq!(columns, vec!["_id", "name", "age", "active"]);
 
         let mut buf: Vec<u8> = Vec::new();
-        write_create_table(&mut buf, "users", &columns, &types).unwrap();
-        write_insert(&mut buf, "users", &columns, &doc1, true).unwrap();
-        let expected = "CREATE TABLE \"users\" (\n  \"_id\" TEXT,\n  \"name\" TEXT,\n  \"age\" INTEGER,\n  \"active\" BOOLEAN\n);\n\nINSERT INTO \"users\" (\"_id\", \"name\", \"age\", \"active\") VALUES ('a', 'Ada', 30, TRUE);";
+        write_create_table(&mut buf, "users", &columns, &types, SqlDialect::Ansi).unwrap();
+        write_insert(&mut buf, "users", &columns, &doc1, true, SqlDialect::Ansi).unwrap();
+        let expected = "CREATE TABLE \"users\" (\n  \"_id\" TEXT,\n  \"name\" TEXT,\n  \"age\" BIGINT,\n  \"active\" BOOLEAN\n);\n\nINSERT INTO \"users\" (\"_id\", \"name\", \"age\", \"active\") VALUES ('a', 'Ada', 30, TRUE);";
         assert_eq!(String::from_utf8(buf).unwrap(), expected);
     }
 
@@ -322,8 +363,8 @@ mod tests {
         let doc2 = doc! { "_id": 2i32 };
         let columns = vec!["_id".to_string()];
         let mut buf: Vec<u8> = Vec::new();
-        write_insert(&mut buf, "t", &columns, &doc1, true).unwrap();
-        write_insert(&mut buf, "t", &columns, &doc2, false).unwrap();
+        write_insert(&mut buf, "t", &columns, &doc1, true, SqlDialect::Ansi).unwrap();
+        write_insert(&mut buf, "t", &columns, &doc2, false, SqlDialect::Ansi).unwrap();
         assert_eq!(
             String::from_utf8(buf).unwrap(),
             "INSERT INTO \"t\" (\"_id\") VALUES (1);\nINSERT INTO \"t\" (\"_id\") VALUES (2);"
@@ -336,7 +377,7 @@ mod tests {
         let columns = vec!["_id".to_string()];
         let drifted = doc! { "_id": 1i32, "name": "x" };
         let mut buf: Vec<u8> = Vec::new();
-        write_insert(&mut buf, "t", &columns, &drifted, true).unwrap();
+        write_insert(&mut buf, "t", &columns, &drifted, true, SqlDialect::Ansi).unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "INSERT INTO \"t\" (\"_id\") VALUES (1);");
     }
 
@@ -345,7 +386,24 @@ mod tests {
         let columns = vec!["_id".to_string(), "name".to_string()];
         let partial = doc! { "_id": 1i32 };
         let mut buf: Vec<u8> = Vec::new();
-        write_insert(&mut buf, "t", &columns, &partial, true).unwrap();
+        write_insert(&mut buf, "t", &columns, &partial, true, SqlDialect::Ansi).unwrap();
         assert_eq!(String::from_utf8(buf).unwrap(), "INSERT INTO \"t\" (\"_id\", \"name\") VALUES (1, NULL);");
+    }
+}
+
+#[cfg(test)]
+mod decimal_tests {
+    use super::*;
+
+    #[test]
+    fn decimals_keep_their_digits() {
+        let lit = |s: &str| sql_literal(Some(&Bson::Decimal128(s.parse().unwrap())), SqlDialect::Ansi);
+        for (text, sql) in [("1E-8", "0.00000001"), ("1E+3", "1000"), ("-1.5E-7", "-0.00000015"), ("123.45", "123.45"), ("-0.10", "-0.10"), ("NaN", "NULL"), ("Infinity", "NULL")] {
+            assert_eq!(lit(text), sql, "{text}");
+        }
+        let mut acc = SqlSchemaAccumulator::new();
+        acc.observe(&mongodb::bson::doc! { "v": Bson::Decimal128("1.1".parse().unwrap()), "w": 1.5, "n": 1i64 });
+        let types = acc.finish().1;
+        assert_eq!([types["v"], types["w"], types["n"]].map(|t| t.as_sql(SqlDialect::Ansi)), ["NUMERIC", "DOUBLE PRECISION", "BIGINT"]);
     }
 }

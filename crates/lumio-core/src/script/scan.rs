@@ -1,40 +1,83 @@
 //! Best-effort static scan for destructive method calls; mirrors `src/lib/domain/scriptScan.ts` (`DESTRUCTIVE`, `stripComments`, `scanDestructive`).
 //! Used by `load()` on PROD sessions: code pulled in from the saved-query library must have passed the user's confirmation.
 
+use std::sync::LazyLock;
+
+use regex::Regex;
+
 /// Method names that mutate or destroy data (keep in step with the frontend list).
 pub const DESTRUCTIVE: &[&str] = &[
     "updateOne", "updateMany", "update",
     "replaceOne", "replace",
-    "deleteOne", "deleteMany", "remove",
+    "deleteOne", "deleteMany", "delete", "remove", "removeOne",
     "bulkWrite",
     "findOneAndUpdate", "findOneAndReplace", "findOneAndDelete", "findAndModify",
     "dropIndexes", "dropIndex", "dropDatabase", "drop",
+    "renameCollection", "dropUser", "dropAllUsers", "dropRole", "dropAllRoles",
 ];
 
-/// Blanks out `/* ... */` and `// ...` comments (like the frontend, without regard to string literals).
+/// Raw commands and pipeline stages that destroy data, as the key of a document.
+static DESTRUCTIVE_KEYS: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(?:^|[\s{,"'])(\$out|\$merge|dropDatabase|dropIndexes|dropAllUsersFromDatabase|dropAllRolesFromDatabase|dropUser|dropRole|drop|delete|update|findAndModify|renameCollection|bulkWrite|convertToCapped|collMod)["']?\s*:"#).expect("regex")
+});
+static RAW_COMMAND: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\b(?:runCommand|adminCommand)\b").expect("regex"));
+/// `db.c["deleteMany"](…)`.
+static INDEXED_CALL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"\[\s*["'`](\w+)["'`]\s*\]\s*\("#).expect("regex"));
+
+/// Blanks out comments, leaving string, template and regex literals alone: `"http://x"` must not hide
+/// the rest of its line from the scan.
 fn strip_comments(src: &str) -> String {
+    let c: Vec<char> = src.chars().collect();
     let mut out = String::with_capacity(src.len());
-    let mut rest = src;
-    while !rest.is_empty() {
-        if let Some(after) = rest.strip_prefix("/*") {
-            match after.find("*/") {
-                Some(end) => {
-                    out.push(' ');
-                    rest = &after[end + 2..];
-                }
-                None => {
-                    out.push_str(rest);
-                    break;
-                }
-            }
-        } else if let Some(after) = rest.strip_prefix("//") {
+    let mut i = 0;
+    // Last non-blank character copied: tells a regex literal from a division.
+    let mut prev = ' ';
+    while i < c.len() {
+        let ch = c[i];
+        let next = c.get(i + 1).copied();
+        if ch == '/' && next == Some('/') {
             out.push(' ');
-            rest = after.find('\n').map_or("", |i| &after[i..]);
-        } else {
-            let c = rest.chars().next().unwrap_or(' ');
-            out.push(c);
-            rest = &rest[c.len_utf8()..];
+            while i < c.len() && c[i] != '\n' {
+                i += 1;
+            }
+            continue;
         }
+        if ch == '/' && next == Some('*') {
+            if let Some(end) = (i + 2..c.len().saturating_sub(1)).find(|&j| c[j] == '*' && c[j + 1] == '/') {
+                out.push(' ');
+                i = end + 2;
+                continue;
+            }
+        }
+        let regex = ch == '/' && (prev == ' ' || "(,=:[!&|?{};+-*%<>~^".contains(prev));
+        if regex || matches!(ch, '"' | '\'' | '`') {
+            let start = i;
+            let mut class = false;
+            i += 1;
+            while i < c.len() {
+                match c[i] {
+                    '\\' => i += 1,
+                    '\n' if ch != '`' => break,
+                    '[' if regex => class = true,
+                    ']' if regex => class = false,
+                    x if x == ch && !class => {
+                        i += 1;
+                        break;
+                    }
+                    _ => {}
+                }
+                i += 1;
+            }
+            i = i.min(c.len());
+            out.extend(&c[start..i]);
+            prev = ch;
+            continue;
+        }
+        out.push(ch);
+        if !ch.is_whitespace() {
+            prev = ch;
+        }
+        i += 1;
     }
     out
 }
@@ -58,14 +101,37 @@ fn calls_method(code: &str, name: &str) -> bool {
 }
 
 /// Distinct destructive method names invoked in `src`, in list order.
-pub fn destructive_ops(src: &str) -> Vec<&'static str> {
+pub fn destructive_ops(src: &str) -> Vec<String> {
     let code = strip_comments(src);
-    DESTRUCTIVE.iter().copied().filter(|n| calls_method(&code, n)).collect()
+    let indexed = |n: &str| INDEXED_CALL.captures_iter(&code).any(|c| &c[1] == n);
+    let mut out: Vec<String> = DESTRUCTIVE.iter().filter(|n| calls_method(&code, n) || indexed(n)).map(|n| n.to_string()).collect();
+    let raw = RAW_COMMAND.is_match(&code);
+    for key in DESTRUCTIVE_KEYS.captures_iter(&code).map(|c| c[1].to_string()) {
+        if (raw || key.starts_with('$')) && !out.contains(&key) {
+            out.push(key);
+        }
+    }
+    out
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_comment_marker_inside_a_literal_hides_nothing() {
+        for src in [
+            r#"var u = "http://x"; db.c.deleteMany({a: 1})"#,
+            r#"var u = 'a//b'; db.c.deleteMany({a: 1})"#,
+            "var u = `//`; db.c.deleteMany({a: 1})",
+            r#"var g = "/*"; db.c.deleteMany({a: 1}); var h = "*/""#,
+            r"db.x.find({u: /^http:\/\//}); db.c.deleteMany({a: 1})",
+            r#"var q = "it\"s //"; db.c.deleteMany({a: 1})"#,
+        ] {
+            assert_eq!(destructive_ops(src), ["deleteMany"], "{src}");
+        }
+        assert!(destructive_ops("var a = 4 / 2; // db.c.drop()\ndb.c.find()").is_empty());
+    }
 
     #[test]
     fn flags_the_same_write_family_as_the_frontend() {
@@ -74,6 +140,15 @@ mod tests {
         for name in DESTRUCTIVE {
             assert_eq!(destructive_ops(&format!("db.c.{name}(x)")), [*name], "{name}");
         }
+    }
+
+    #[test]
+    fn finds_commands_stages_and_indexed_calls() {
+        assert_eq!(destructive_ops("db.runCommand({dropDatabase: 1})"), ["dropDatabase"]);
+        assert_eq!(destructive_ops("db.c.aggregate([{ $out: 'x' }])"), ["$out"]);
+        assert_eq!(destructive_ops(r#"db.c["deleteMany"]({ a: 1 })"#), ["deleteMany"]);
+        assert_eq!(destructive_ops("b.find({}).delete()"), ["delete"]);
+        assert!(destructive_ops("db.c.find({ update: 1 })").is_empty());
     }
 
     #[test]

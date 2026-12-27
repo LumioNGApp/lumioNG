@@ -167,12 +167,18 @@ struct RecordingSink {
     inserted: Vec<Document>,
     replaced: Vec<(Bson, Document)>,
     deleted: Vec<Bson>,
+    /// Documents outside the filter: (source, target) keys.
+    outside: (Vec<Bson>, Vec<Bson>),
+    failing: bool,
 }
 
 impl SyncSink for RecordingSink {
     async fn insert(&mut self, docs: Vec<Document>) -> Result<BatchOutcome, AppError> {
         self.calls.push(("insert", docs.len()));
         let n = docs.len() as u64;
+        if self.failing {
+            return Ok(BatchOutcome { applied: 0, failed: n, errors: vec!["E11000".into()] });
+        }
         self.inserted.extend(docs);
         Ok(BatchOutcome { applied: n, ..Default::default() })
     }
@@ -188,6 +194,10 @@ impl SyncSink for RecordingSink {
         self.deleted.extend(ids);
         Ok(BatchOutcome { applied: n, ..Default::default() })
     }
+    async fn present(&mut self, in_source: bool, keys: Vec<Bson>) -> Result<Vec<Bson>, AppError> {
+        let there = if in_source { &self.outside.0 } else { &self.outside.1 };
+        Ok(keys.into_iter().filter(|k| there.contains(k)).collect())
+    }
 }
 
 const ALL: SyncFlags = SyncFlags { insert_missing: true, replace_different: true, delete_extra: true };
@@ -202,7 +212,7 @@ fn sample() -> (Vec<Document>, Vec<Document>) {
 async fn sync(src: Vec<Document>, dst: Vec<Document>, key: &str, flags: SyncFlags, dry_run: bool) -> (SyncReport, RecordingSink) {
     let mut sink = RecordingSink::default();
     let join = MergeJoin::new(st(src), st(dst), key, &[]);
-    let r = run_sync(join, flags, key == "_id", dry_run, None, &mut sink, |_, _| true).await.unwrap();
+    let r = run_sync(join, flags, false, dry_run, None, &mut sink, |_, _| true).await.unwrap();
     (r, sink)
 }
 
@@ -255,7 +265,7 @@ async fn cancel_stops_before_the_next_batch() {
     let src: Vec<Document> = (0..2500).map(|i| doc! {"_id": i}).collect();
     let mut sink = RecordingSink::default();
     let join = MergeJoin::new(st(src), st(vec![]), "_id", &[]);
-    let r = run_sync(join, ALL, true, false, None, &mut sink, |read, _| read < 1500).await.unwrap();
+    let r = run_sync(join, ALL, false, false, None, &mut sink, |read, _| read < 1500).await.unwrap();
     assert!(r.cancelled);
     assert_eq!(sink.calls, vec![("insert", 1000)]);
     assert_eq!(r.applied.insert, 1000);
@@ -270,13 +280,14 @@ async fn write_errors_are_counted_and_join_errors_mention_what_was_written() {
         }
         async fn replace(&mut self, _: Vec<(Bson, Document)>) -> Result<BatchOutcome, AppError> { Ok(BatchOutcome::default()) }
         async fn delete(&mut self, _: Vec<Bson>) -> Result<BatchOutcome, AppError> { Ok(BatchOutcome::default()) }
+        async fn present(&mut self, _: bool, _: Vec<Bson>) -> Result<Vec<Bson>, AppError> { Ok(vec![]) }
     }
     let src: Vec<Document> = (0..3).map(|i| doc! {"_id": i}).collect();
-    let r = run_sync(MergeJoin::new(st(src), st(vec![]), "_id", &[]), ALL, true, false, None, &mut Failing, |_, _| true).await.unwrap();
+    let r = run_sync(MergeJoin::new(st(src), st(vec![]), "_id", &[]), ALL, false, false, None, &mut Failing, |_, _| true).await.unwrap();
     assert_eq!((r.applied.insert, r.failed, r.errors.clone()), (2, 1, vec!["E11000".to_string()]));
 
     let src: Vec<Document> = (0..1001).map(|i| doc! {"_id": i}).chain([doc! {"_id": 0}]).collect();
-    let e = run_sync(MergeJoin::new(st(src), st(vec![]), "_id", &[]), ALL, true, false, None, &mut RecordingSink::default(), |_, _| true)
+    let e = run_sync(MergeJoin::new(st(src), st(vec![]), "_id", &[]), ALL, false, false, None, &mut RecordingSink::default(), |_, _| true)
         .await
         .unwrap_err();
     assert!(e.to_string().contains("1000 inserted"), "{e}");
@@ -285,7 +296,7 @@ async fn write_errors_are_counted_and_join_errors_mention_what_was_written() {
 
 async fn sync_limited(src: Vec<Document>, dst: Vec<Document>, limits: SyncCounts) -> (Result<SyncReport, AppError>, RecordingSink) {
     let mut sink = RecordingSink::default();
-    let r = run_sync(MergeJoin::new(st(src), st(dst), "_id", &[]), ALL, true, false, Some(limits), &mut sink, |_, _| true).await;
+    let r = run_sync(MergeJoin::new(st(src), st(dst), "_id", &[]), ALL, false, false, Some(limits), &mut sink, |_, _| true).await;
     (r, sink)
 }
 
@@ -336,10 +347,11 @@ async fn writes_that_neither_apply_nor_fail_are_reported_as_skipped() {
             Ok(BatchOutcome { applied: 1, ..Default::default() })
         }
         async fn delete(&mut self, _: Vec<Bson>) -> Result<BatchOutcome, AppError> { Ok(BatchOutcome::default()) }
+        async fn present(&mut self, _: bool, _: Vec<Bson>) -> Result<Vec<Bson>, AppError> { Ok(vec![]) }
     }
     let src = vec![doc! {"_id": 1, "a": 1}, doc! {"_id": 2, "a": 1}];
     let dst = vec![doc! {"_id": 1, "a": 2}, doc! {"_id": 2, "a": 2}];
-    let r = run_sync(MergeJoin::new(st(src), st(dst), "_id", &[]), ALL, true, false, None, &mut Vanished, |_, _| true).await.unwrap();
+    let r = run_sync(MergeJoin::new(st(src), st(dst), "_id", &[]), ALL, false, false, None, &mut Vanished, |_, _| true).await.unwrap();
     assert_eq!((r.applied.replace, r.failed, r.skipped), (1, 0, 1));
 }
 
@@ -353,4 +365,38 @@ async fn id_type_change_is_skipped_not_replaced() {
     let (r, sink) = sync(src, dst, "_id", ALL, false).await;
     assert_eq!(sink.replaced, vec![(Bson::Int32(2), doc! {"_id": 2, "a": 1})]);
     assert_eq!((r.applied.replace, r.type_conflicts, r.failed, r.skipped), (1, 1, 0, 0));
+}
+
+#[tokio::test]
+async fn a_filtered_sync_skips_documents_the_other_side_holds_outside_the_filter() {
+    let (src, dst) = sample();
+    for dry_run in [true, false] {
+        let mut sink = RecordingSink { outside: (vec![Bson::Int32(4)], vec![Bson::Int32(1)]), ..Default::default() };
+        let r = run_sync(MergeJoin::new(st(src.clone()), st(dst.clone()), "_id", &[]), ALL, true, dry_run, None, &mut sink, |_, _| true).await.unwrap();
+        assert_eq!(r.planned, SyncCounts { insert: 1, replace: 1, delete: 1 });
+        if !dry_run {
+            assert_eq!((sink.inserted, sink.deleted), (vec![doc! {"_id": 5, "a": 5}], vec![Bson::Int32(6)]));
+        }
+    }
+}
+
+#[tokio::test]
+async fn nothing_is_deleted_after_a_failed_write() {
+    let (src, dst) = sample();
+    let mut sink = RecordingSink { failing: true, ..Default::default() };
+    let r = run_sync(MergeJoin::new(st(src), st(dst), "_id", &[]), ALL, false, false, None, &mut sink, |_, _| true).await.unwrap();
+    assert!(sink.deleted.is_empty());
+    assert_eq!((r.failed, r.applied.delete, r.skipped), (2, 0, 2));
+    assert!(r.errors[0].contains("2 deletes were not run"), "{:?}", r.errors);
+}
+
+#[tokio::test]
+async fn deletes_run_last_and_a_replace_keeps_the_ignored_fields_of_the_target() {
+    let src = vec![doc! {"_id": 2, "a": 1, "at": 1, "m": {"x": 1, "seen": 1}}, doc! {"_id": 3}];
+    let dst = vec![doc! {"_id": 1}, doc! {"_id": 2, "a": 0, "at": 9, "m": {"x": 0}}];
+    let mut sink = RecordingSink::default();
+    let join = MergeJoin::new(st(src), st(dst), "_id", &["at".into(), "m.seen".into()]);
+    run_sync(join, ALL, false, false, None, &mut sink, |_, _| true).await.unwrap();
+    assert_eq!(sink.calls, vec![("insert", 1), ("replace", 1), ("delete", 1)]);
+    assert_eq!(sink.replaced[0].1, doc! {"_id": 2, "a": 1, "at": 9, "m": {"x": 1}});
 }
