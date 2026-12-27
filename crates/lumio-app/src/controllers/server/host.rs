@@ -47,7 +47,7 @@ pub struct HostTab {
     ops_loading: bool,
     ops_loaded: bool,
     ops_error: Option<Msg>,
-    killing: Option<f64>,
+    killing: Option<OpId>,
     topo: Option<Topo>,
     topo_loading: bool,
     topo_error: Option<Msg>,
@@ -539,80 +539,68 @@ impl Host {
             id.and_then(|id| st.tabs.get(&id).and_then(|t| t.poller.slow.get(i).cloned()).map(|o| (id, o)))
         };
         let Some((id, op)) = target else { return };
-        let Some(info) = self.sessions.session_info(&id) else { return };
-        if info.read_only {
-            return;
-        }
-        let opid = opid_text(&op.opid);
-        let (mut ask, _) = Ask::policy(
-            DestructiveOp::KillOp,
-            &info.environment,
-            &opid,
-            msg("destructive_title_killOp", &[]),
-            msg("destructive_irreversible", &[]),
-            msg("destructive_action_killOp", &[]),
-        );
         let who = if op.app_name.is_empty() { op.client.clone() } else { op.app_name.clone() };
-        ask.detail = [format!("opid {opid}"), op.op.clone(), op.ns.clone(), who].into_iter().filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         let me = self.clone();
-        self.b.with_ui(|ui| {
-            self.confirm.ask(ui, ask, move |_| {
-                let (core, sid, oid) = (me.b.core.clone(), id.clone(), op.opid.clone());
-                let me2 = me.clone();
-                me.b.run(async move { server::kill_op(sid, to_core_opid(&oid), core.state::<AppState>()).await }, move |ui, res| {
-                    match res {
-                        Ok(()) => {
-                            if let Some(t) = lock(&me2.st).tabs.get_mut(&id) {
-                                t.poller.forget_slow(&op.opid);
-                            }
-                            me2.push(ui);
-                        }
-                        Err(e) => toasts::push(ui, ToastLevel::Error, error_msg(&e)),
-                    }
-                });
-            })
+        self.ask_kill(id.clone(), op.opid.clone(), [op.op, op.ns, who], move |ui, res| match res {
+            Ok(()) => {
+                if let Some(t) = lock(&me.st).tabs.get_mut(&id) {
+                    t.poller.forget_slow(&op.opid);
+                }
+                me.push(ui);
+            }
+            Err(m) => toasts::push(ui, ToastLevel::Error, m),
         });
     }
 
-    /// Kill from Current Operations (plain confirm), then reload the list.
+    /// Kill from Current Operations, then reload the list.
     fn kill_op(self: &Arc<Self>, i: usize) {
         let target = {
             let st = lock(&self.st);
             let id = st.shown.clone();
-            id.and_then(|id| st.tabs.get(&id).and_then(|t| t.ops.get(i).map(|o| o.opid)).map(|o| (id, o)))
+            id.and_then(|id| st.tabs.get(&id).and_then(|t| t.ops.get(i).cloned()).map(|o| (id, o)))
         };
-        let Some((id, opid)) = target else { return };
-        if self.sessions.session_info(&id).is_none_or(|s| s.read_only) {
-            return;
-        }
-        let text = num_text(opid);
-        let ask = Ask {
-            title: msg("current_ops_kill_title", &[]),
-            message: msg("current_ops_kill_message", &[&text]),
-            detail: String::new(),
-            action: msg("current_ops_kill", &[]),
-            expect: String::new(),
-            prod: false,
-        };
+        let Some((id, op)) = target else { return };
+        let who = op.app_name.or(op.client).unwrap_or_default();
+        let me = self.clone();
+        self.ask_kill(id.clone(), op.opid, [op.op.unwrap_or_default(), op.ns.unwrap_or_default(), who], move |ui, res| {
+            let ok = res.is_ok();
+            if let Some(t) = lock(&me.st).tabs.get_mut(&id) {
+                t.ops_error = res.err().or(t.ops_error.take());
+            }
+            me.push(ui);
+            if ok {
+                me.load_ops(id);
+            }
+        });
+    }
+
+    /// Asks as the session's environment requires (production: type the opid), then kills `opid`.
+    fn ask_kill(self: &Arc<Self>, id: String, opid: OpId, about: [String; 3], done: impl FnOnce(&AppWindow, Result<(), Msg>) + Send + 'static) {
+        let Some(info) = self.sessions.session_info(&id).filter(|s| !s.read_only) else { return };
+        let text = opid_text(&opid);
+        let (mut ask, _) = Ask::policy(
+            DestructiveOp::KillOp,
+            &info.environment,
+            &text,
+            msg("destructive_title_killOp", &[]),
+            msg("destructive_irreversible", &[]),
+            msg("destructive_action_killOp", &[]),
+        );
+        ask.detail = [format!("opid {text}")].into_iter().chain(about).filter(|s| !s.is_empty()).collect::<Vec<_>>().join(" · ");
         let me = self.clone();
         self.b.with_ui(|ui| {
             self.confirm.ask(ui, ask, move |ui| {
-                if let Some(t) = lock(&me.st).tabs.get_mut(&id) {
-                    t.killing = Some(opid);
-                }
+                let set = move |me: &Self, id: &str, op: Option<OpId>| {
+                    if let Some(t) = lock(&me.st).tabs.get_mut(id) {
+                        t.killing = op;
+                    }
+                };
+                set(&me, &id, Some(opid.clone()));
                 me.push(ui);
                 let (core, sid, me2) = (me.b.core.clone(), id.clone(), me.clone());
-                me.b.run(async move { server::kill_op(sid, server::OpId::Num(opid as i64), core.state::<AppState>()).await }, move |ui, res| {
-                    if let Some(t) = lock(&me2.st).tabs.get_mut(&id) {
-                        t.killing = None;
-                        if let Err(e) = &res {
-                            t.ops_error = Some(error_msg(e));
-                        }
-                    }
-                    me2.push(ui);
-                    if res.is_ok() {
-                        me2.load_ops(id);
-                    }
+                me.b.run(async move { server::kill_op(sid, to_core_opid(&opid), core.state::<AppState>()).await }, move |ui, res| {
+                    set(&me2, &id, None);
+                    done(ui, res.map_err(|e| error_msg(&e)));
                 });
             })
         });
@@ -785,10 +773,10 @@ impl Host {
                 let own = o.app_name.as_deref() == Some(OWN_APP_NAME);
                 let s = |v: &Option<String>| v.clone().unwrap_or_else(|| "—".into());
                 row(
-                    vec![num_text(o.opid), opt_num(o.secs_running), s(&o.op), s(&o.ns), s(&o.client), if own { String::new() } else { s(&o.app_name) }],
+                    vec![opid_text(&o.opid), opt_num(o.secs_running), s(&o.op), s(&o.ns), s(&o.client), if own { String::new() } else { s(&o.app_name) }],
                     own,
                     own,
-                    !read_only && t.killing != Some(o.opid),
+                    !read_only && t.killing.as_ref() != Some(&o.opid),
                 )
             })
             .collect();

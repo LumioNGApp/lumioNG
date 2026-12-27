@@ -17,7 +17,7 @@ use lumio_domain::undo::UndoKind;
 use slint::ComponentHandle;
 
 use crate::bridge::lock;
-use crate::controllers::collection_edit::{cell_undo, commit_request, edit_seed, edit_value, ids_filter, EditKind};
+use crate::controllers::collection_edit::{cell_seed, cell_undo, commit_request, edit_value, fetch_doc, ids_filter, EditKind};
 use crate::controllers::grid_bridge::{self as gb, View};
 use crate::controllers::settings::{stage_cell_edits, STAGE_EDITS_KEY};
 use crate::controllers::toasts;
@@ -33,9 +33,82 @@ use super::*;
 pub(crate) struct Committed {
     pub attempted: Vec<PendingEdit>,
     pub written: Vec<PendingEdit>,
+    /// Not written, the stored value being another one now (`before`: that value).
+    pub changed: Vec<PendingEdit>,
     pub missing: usize,
     pub logged: Vec<(PendingEdit, u64)>,
     pub error: Option<Msg>,
+}
+
+/// How a confirmed delete ended.
+pub(crate) enum Deleted {
+    /// Documents deleted (or why not) and their copies.
+    Ran(Result<u64, Msg>, Option<Vec<Doc>>),
+    /// Nothing deleted: these `_id`s could not be copied for undo.
+    NoCopy(Vec<String>),
+}
+
+/// Writes staged edits one by one until an error; an edit whose stored value is another one now is not written.
+pub(crate) async fn write_staged(core: &lumio_core::Core, (s, d, c): (String, String, String), edits: Vec<PendingEdit>) -> Committed {
+    let mut r = Committed::default();
+    for e in edits {
+        let Some((filter, update)) = commit_request(&e) else {
+            r.attempted.push(e);
+            continue;
+        };
+        let started = std::time::Instant::now();
+        let matched = match mutation::update_one(s.clone(), d.clone(), c.clone(), Some(filter), update, false, None, core.state::<AppState>()).await {
+            Ok(res) => res.matched > 0,
+            Err(err) => {
+                r.error = Some(crate::msg::error_msg(&err));
+                break;
+            }
+        };
+        r.logged.push((e.clone(), started.elapsed().as_millis() as u64));
+        if matched {
+            r.attempted.push(e.clone());
+            r.written.push(e);
+            continue;
+        }
+        match fetch_doc(core.clone(), (s.clone(), d.clone(), c.clone()), e.id_json.clone()).await {
+            Ok(doc) => {
+                r.attempted.push(e.clone());
+                r.changed.push(PendingEdit { before: get_by_path(&doc, &e.path).cloned(), ..e });
+            }
+            Err(m) if m.key == "undo_gone" => {
+                r.attempted.push(e);
+                r.missing += 1;
+            }
+            Err(m) => {
+                r.error = Some(m);
+                break;
+            }
+        }
+    }
+    r
+}
+
+/// Copies the documents for undo, then deletes them.
+pub(crate) async fn delete_with_copies(core: &lumio_core::Core, (s, d, c): (String, String, String), ids: Vec<String>, filter: String, without_copy: bool) -> Deleted {
+    let copies = if ids.len() <= UNDO_DELETE_CAP {
+        let wanted: HashSet<&String> = ids.iter().collect();
+        let read = query::find_raw_by_ids(s.clone(), d.clone(), c.clone(), ids.clone(), core.state::<AppState>()).await;
+        let docs = read.ok().map(|texts| texts.iter().filter_map(|t| serde_json::from_str::<Doc>(t).ok()).filter(|doc| id_json(doc).is_some_and(|i| wanted.contains(&i))).collect::<Vec<_>>());
+        if docs.is_none() && !without_copy {
+            return Deleted::NoCopy(ids);
+        }
+        docs
+    } else {
+        None
+    };
+    let res = mutation::delete_many(s, d, c, Some(filter), false, core.state::<AppState>()).await.map_err(|e| crate::msg::error_msg(&e));
+    Deleted::Ran(res, copies)
+}
+
+impl crate::bridge::Recover for Deleted {
+    fn panicked() -> Self {
+        Deleted::Ran(Err(<Msg as crate::bridge::PanicError>::panicked()), None)
+    }
 }
 
 /// A panicked commit: nothing written, the error shown (the edits stay staged).
@@ -48,7 +121,7 @@ impl crate::bridge::Recover for Committed {
 impl CollectionTabs {
     /// Opens the editor for `path` of document `row` (0.6.0 `startEdit`): in the cell, or the dialog
     /// for long strings and objects / arrays (a staged value is edited further).
-    pub(crate) fn begin_edit(&self, id: u64, row: usize, path: &str) {
+    pub(crate) fn begin_edit(self: &Arc<Self>, id: u64, row: usize, path: &str) {
         crate::controllers::grid_menu::release_edit();
         if lock(&self.st).edit.as_ref().is_some_and(|e| e.saving) {
             return;
@@ -59,16 +132,56 @@ impl CollectionTabs {
             return self.status(msg("collection_view_no_id_update", &[]));
         };
         let current = get_by_path(&doc, path).cloned();
-        let Some((text, kind)) = edit_seed(path, current.as_ref()) else {
+        let Some((text, kind)) = cell_seed(&doc, path) else {
             return self.status(msg("err_inline_unsupported", &[]));
         };
-        let inline = kind != EditKind::Modal;
+        let projected = lock(&self.st).tab(id).is_some_and(|t| t.rows_projected);
+        if projected && current.as_ref().is_some_and(|v| v.is_object() || v.is_array()) {
+            return self.fetch_then_edit(id, row, path, id_json);
+        }
+        self.open_cell_editor(id, row, path, id_json, current, &text, kind);
+    }
+
+    /// Hidden columns are missing from the loaded value: the stored one is read and edited, else
+    /// saving would delete them.
+    fn fetch_then_edit(self: &Arc<Self>, id: u64, row: usize, path: &str, id_json: String) {
+        let Some(ns) = self.tab_target(id) else { return };
+        let read = fetch_doc(self.b.core.clone(), ns, id_json.clone());
+        let (me, path) = (self.clone(), path.to_string());
+        self.b.run(read, move |ui, res| match res {
+            Ok(full) => me.edit_fetched(id, row, &path, id_json, &full),
+            Err(m) => toasts::push(ui, ToastLevel::Error, m),
+        });
+    }
+
+    /// The whole stored document arrived: staged edits of it are put back on top.
+    pub(crate) fn edit_fetched(&self, id: u64, row: usize, path: &str, id_json: String, full: &Doc) {
+        let same_row = gb::doc(id, row).as_ref().and_then(lumio_domain::docid::id_json).as_deref() == Some(id_json.as_str());
+        let (current, seed) = {
+            let mut st = lock(&self.st);
+            if !same_row || st.edit.is_some() || st.shown != Some(id) {
+                return;
+            }
+            let Some((s, d, c)) = st.tab(id).map(|t| (t.session.clone(), t.db.clone(), t.coll.clone())) else { return };
+            let staged = st.edits.list(&s, &d, &c).iter().filter(|e| e.id_json == id_json).cloned().collect::<Vec<_>>();
+            let doc = staged.iter().fold(full.clone(), |acc, e| lumio_domain::celledit::set_by_path(&acc, &e.path, e.after.clone()));
+            (get_by_path(&doc, path).cloned(), cell_seed(&doc, path))
+        };
+        let Some((text, kind)) = seed else { return };
+        self.open_cell_editor(id, row, path, id_json, current, &text, kind);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_cell_editor(&self, id: u64, row: usize, path: &str, id_json: String, current: Option<serde_json::Value>, text: &str, kind: EditKind) {
+        // Only the table draws the in-cell editor.
+        let in_table = lock(&self.st).tab(id).is_some_and(|t| t.view == View::Table);
+        let inline = in_table && kind != EditKind::Modal;
         lock(&self.st).edit = Some(EditCtx { tab: id, row, id_json, path: path.to_string(), original: current, kind, inline, saving: false });
         self.b.with_ui(|ui| {
             let g = ui.global::<CollUi>();
             g.set_edit_error(Msg::default());
             if inline {
-                gb::begin_inline_edit(id, row, path, &text);
+                gb::begin_inline_edit(id, row, path, text);
             } else {
                 g.set_edit_path(path.into());
                 g.set_edit_text(text.into());
@@ -196,7 +309,7 @@ impl CollectionTabs {
             self.log_cell_write(&ns.0, &ns.2, &edit, ms);
         }
         let res = match res {
-            Ok((0, _)) => Err(msg("pending_missing_one", &[])),
+            Ok((0, _)) => Err(msg("edit_changed_meanwhile", &[])),
             Ok(_) => Ok(()),
             Err(m) => Err(m),
         };
@@ -243,7 +356,7 @@ impl CollectionTabs {
     }
 
     /// Bare Enter: the next row's cell of the same column, if there is one (0.6.0 `commitAndAdvance`).
-    fn advance_edit(&self, id: u64, row: usize, path: &str) {
+    fn advance_edit(self: &Arc<Self>, id: u64, row: usize, path: &str) {
         if row + 1 < gb::doc_count(id) {
             self.begin_edit(id, row + 1, path);
         }
@@ -282,32 +395,7 @@ impl CollectionTabs {
         let me = self.clone();
         let (s, d, c) = (session.clone(), db.clone(), coll.clone());
         self.b.run(
-            async move {
-                let mut r = Committed::default();
-                for e in edits {
-                    let Some((filter, update)) = commit_request(&e) else {
-                        r.attempted.push(e);
-                        continue;
-                    };
-                    let started = std::time::Instant::now();
-                    match mutation::update_one(s.clone(), d.clone(), c.clone(), Some(filter), update, false, None, core.state::<AppState>()).await {
-                        Ok(res) => {
-                            r.logged.push((e.clone(), started.elapsed().as_millis() as u64));
-                            r.attempted.push(e.clone());
-                            if res.matched == 0 {
-                                r.missing += 1;
-                            } else {
-                                r.written.push(e);
-                            }
-                        }
-                        Err(err) => {
-                            r.error = Some(crate::msg::error_msg(&err));
-                            break;
-                        }
-                    }
-                }
-                r
-            },
+            async move { write_staged(&core, (s, d, c), edits).await },
             move |ui, r| me.pending_committed(ui, id, (session, db, coll), r),
         );
     }
@@ -330,6 +418,11 @@ impl CollectionTabs {
                 t.loading = false;
             }
             st.edits.finish_commit(&session, &db, &coll, &r.attempted);
+            for e in &r.changed {
+                if !st.edits.list(&session, &db, &coll).iter().any(|p| p.id_json == e.id_json && p.path == e.path) {
+                    st.edits.stage(&session, &db, &coll, e.clone());
+                }
+            }
             // The namespace's view now, which may be a new one if the user switched away and back.
             let view = st.views.iter().find(|t| t.session == session && t.db == db && t.coll == coll).map(|t| t.id);
             (view, st.edits.list(&session, &db, &coll).to_vec())
@@ -341,6 +434,9 @@ impl CollectionTabs {
             let n = r.written.len().to_string();
             let done = if r.written.len() == 1 { msg("pending_committed_one", &[]) } else { msg("pending_committed", &[&n]) };
             toasts::push(ui, ToastLevel::Success, done);
+        }
+        if !r.changed.is_empty() {
+            toasts::push(ui, ToastLevel::Error, msg("pending_changed", &[&r.changed.len().to_string()]));
         }
         if r.missing > 0 {
             let m = if r.missing == 1 { msg("pending_missing_one", &[]) } else { msg("pending_missing", &[&r.missing.to_string()]) };
@@ -395,44 +491,47 @@ impl CollectionTabs {
         } else {
             (msg("destructive_title_deleteMany", &[]), msg("destructive_action_deleteMany", &[&count]))
         };
-        lock(&self.st).delete = Some(DeleteJob { session: session.into(), db: db.into(), coll: coll.into(), ids, done: Box::new(done) });
+        let dialog = (title, action, desc.expected_name.unwrap_or_default());
+        self.show_delete(DeleteJob { session: session.into(), db: db.into(), coll: coll.into(), ids, done: Box::new(done), dialog, without_copy: false });
+    }
+
+    fn show_delete(&self, job: DeleteJob) {
+        let (title, action, expected) = job.dialog.clone();
+        lock(&self.st).delete = Some(job);
         self.b.with_ui(|ui| {
             let g = ui.global::<CollUi>();
             g.set_delete_title(title);
             g.set_delete_action(action);
-            g.set_delete_expected(desc.expected_name.unwrap_or_default().into());
+            g.set_delete_expected(expected.into());
             g.set_delete_open(true);
         });
     }
 
     /// Confirmed: full copies first (the grid may hold projected rows; an encrypting session's
-    /// ciphertext is read as stored) so the delete can be undone, then `delete_many` by `_id`.
+    /// ciphertext is read as stored) so the delete can be undone, then `delete_many` by `_id`. Without
+    /// those copies nothing is deleted until the user confirms once more.
     pub(super) fn confirm_delete(self: &Arc<Self>) {
         let Some(job) = lock(&self.st).delete.take() else { return };
         self.b.with_ui(|ui| ui.global::<CollUi>().set_delete_open(false));
-        let DeleteJob { session, db, coll, ids, done } = job;
+        let DeleteJob { session, db, coll, ids, done, dialog, without_copy } = job;
         let Some(filter) = ids_filter(&ids) else { return };
         let core = self.b.core.clone();
+        let me = self.clone();
         let (s, d, c) = (session.clone(), db.clone(), coll.clone());
         self.b.run(
-            async move {
-                let wanted: HashSet<String> = ids.iter().cloned().collect();
-                let snapshot = if ids.len() <= UNDO_DELETE_CAP {
-                    match query::find_raw_by_ids(s.clone(), d.clone(), c.clone(), ids.clone(), core.state::<AppState>()).await {
-                        Ok(texts) => Some(texts.iter().filter_map(|t| serde_json::from_str::<Doc>(t).ok()).filter(|doc| id_json(doc).is_some_and(|i| wanted.contains(&i))).collect::<Vec<_>>()),
-                        Err(_) => None,
+            async move { delete_with_copies(&core, (s, d, c), ids, filter, without_copy).await },
+            move |ui, end| {
+                let (res, snapshot) = match end {
+                    Deleted::Ran(res, snapshot) => (res, snapshot),
+                    Deleted::NoCopy(ids) => {
+                        toasts::push(ui, ToastLevel::Error, msg("delete_no_copy", &[]));
+                        // Another delete may be waiting for its answer by now.
+                        if lock(&me.st).delete.is_none() {
+                            me.show_delete(DeleteJob { session, db, coll, ids, done, dialog, without_copy: true });
+                        }
+                        return;
                     }
-                } else {
-                    None
                 };
-                let snapshot_failed = ids.len() <= UNDO_DELETE_CAP && snapshot.is_none();
-                let res = mutation::delete_many(s, d, c, Some(filter), false, core.state::<AppState>()).await.map_err(|e| crate::msg::error_msg(&e));
-                (res, snapshot, snapshot_failed)
-            },
-            move |ui, (res, snapshot, snapshot_failed)| {
-                if snapshot_failed {
-                    toasts::push(ui, ToastLevel::Error, msg("undo_snapshot_failed", &[]));
-                }
                 match res {
                     Ok(n) => match snapshot.filter(|s| !s.is_empty()) {
                         Some(docs) => undo::record(&session, &db, &coll, UndoKind::Delete { docs }),
@@ -443,5 +542,62 @@ impl CollectionTabs {
                 done(ui);
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::controllers::collection_edit::id_filter;
+    use lumio_core::state::Session;
+    use mongodb::bson::{doc, Document};
+    use serde_json::json;
+
+    /// Writes only to `lumio_test_edits.cells` (dropped at the end).
+    #[test]
+    #[ignore = "needs a MongoDB server (LUMIO_TEST_MONGO_URI, default mongodb://localhost:27017)"]
+    fn edits_and_deletes_never_lose_what_others_wrote() {
+        tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap().block_on(edits_and_deletes());
+    }
+
+    async fn edits_and_deletes() {
+        let uri = std::env::var("LUMIO_TEST_MONGO_URI").unwrap_or_else(|_| "mongodb://localhost:27017".into());
+        let root = std::env::temp_dir().join(format!("lumio-app-edits-{}", std::process::id()));
+        let core = lumio_core::Core::new(lumio_core::Paths::rooted_at(&root), lumio_core::Sink::noop());
+        let client = mongodb::Client::with_uri_str(&uri).await.unwrap();
+        let db = client.database("lumio_test_edits");
+        db.drop().await.unwrap();
+        let coll = db.collection::<Document>("cells");
+        coll.insert_one(doc! { "_id": 1, "o": { "a": 1, "b": 1 }, "l": [1, { "x": f64::NAN }], "d": 1.5, "n": null, "big": 5_i64 }).await.unwrap();
+        core.state::<AppState>().insert_session("s".into(), Session::new(client.clone(), false, "S".into(), String::new())).await;
+        let ns = || ("s".to_string(), "lumio_test_edits".to_string(), "cells".to_string());
+        let id = json!({ "$numberInt": "1" }).to_string();
+        let read = || async { fetch_doc(core.clone(), ns(), json!({ "$numberInt": "1" }).to_string()).await.unwrap() };
+        let staged = |doc: &Doc, path: &str| PendingEdit { id_json: id.clone(), path: path.into(), before: get_by_path(doc, path).cloned(), after: json!("new") };
+
+        // Every kind of unchanged value is matched and written.
+        let seen = read().await;
+        let r = write_staged(&core, ns(), ["l.1.x", "l", "d", "n", "big", "absent"].map(|p| staged(&seen, p)).to_vec()).await;
+        assert_eq!((r.written.len(), r.changed.len(), r.missing), (5, 1, 0), "`l` changed with its own element");
+        assert!(r.error.is_none());
+
+        // Someone else changes o.b: the stale object is not written over it.
+        let seen = read().await;
+        coll.update_one(doc! { "_id": 1 }, doc! { "$set": { "o.b": 2 } }).await.unwrap();
+        let r = write_staged(&core, ns(), vec![staged(&seen, "o")]).await;
+        assert!(r.written.is_empty() && r.missing == 0);
+        assert_eq!(r.changed[0].before, get_by_path(&read().await, "o").cloned(), "staged again on the present value");
+        assert_eq!(coll.find_one(doc! { "_id": 1 }).await.unwrap().unwrap().get_document("o").unwrap(), &doc! { "a": 1, "b": 2 });
+        assert_eq!(write_staged(&core, ns(), r.changed).await.written.len(), 1);
+
+        // No copy, no delete; confirmed again it goes on. An unknown session cannot be read.
+        let filter = id_filter(&id).unwrap();
+        let lost = ("gone".to_string(), ns().1, ns().2);
+        assert!(matches!(delete_with_copies(&core, lost.clone(), vec![id.clone()], filter.clone(), false).await, Deleted::NoCopy(ids) if ids == [id.clone()]));
+        assert!(matches!(delete_with_copies(&core, lost, vec![id.clone()], filter.clone(), true).await, Deleted::Ran(Err(_), None)));
+        assert!(matches!(delete_with_copies(&core, ns(), vec![id.clone()], filter, false).await, Deleted::Ran(Ok(1), Some(docs)) if docs.len() == 1));
+        assert_eq!(write_staged(&core, ns(), vec![staged(&seen, "d")]).await.missing, 1);
+        db.drop().await.unwrap();
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

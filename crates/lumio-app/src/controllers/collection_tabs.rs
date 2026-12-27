@@ -9,7 +9,7 @@
 //! Submodules: `paging`, `toolbar` (Run, history, view presets), `chips`, `columns`, `editing`,
 //! `menus`, `drawer` (DocPeek + references), `screens` (document screens, Watch), `views` (pure state).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use lumio_core::services::index;
@@ -92,6 +92,9 @@ struct CollView {
     peek: PeekState,
     /// A page has arrived since the tab opened (in-grid loading placeholder until then).
     loaded_once: bool,
+    /// The loaded rows were read without the hidden columns; `load_projected`: the running load is.
+    rows_projected: bool,
+    load_projected: bool,
     load_started: Option<std::time::Instant>,
     /// Applied filter ("" = all documents).
     filter: String,
@@ -114,11 +117,14 @@ struct CollView {
     /// The running page load: aborted when a newer load starts or the view goes, so a dropped
     /// "Show all" stops fetching.
     load_task: Option<tokio::task::AbortHandle>,
+    /// The running count: apart from the page, so paging on does not drop it.
+    count_task: Option<tokio::task::AbortHandle>,
+    count_generation: u64,
 }
 
 impl Drop for CollView {
     fn drop(&mut self) {
-        if let Some(h) = self.load_task.take() {
+        for h in [self.load_task.take(), self.count_task.take()].into_iter().flatten() {
             h.abort();
         }
     }
@@ -139,6 +145,8 @@ struct MenuCtx {
     tab: u64,
     view: View,
     row: Option<usize>,
+    /// `_id` of the document on `row` when the menu opened.
+    doc_id: Option<String>,
     path: Option<String>,
     /// The clicked cell's value when the menu opened (the cell filters; the page may change meanwhile).
     cell: Option<serde_json::Value>,
@@ -154,6 +162,8 @@ struct State {
     seeded: views::SeededFilters,
     /// Staged cell edits per namespace (pending edits bar). Undo is app-wide (`controllers/undo.rs`).
     edits: views::PendingEdits,
+    /// Drawers left with unsaved changes when their view was dropped, by (session, db, coll).
+    kept_drafts: HashMap<(String, String, String), PeekState>,
     depth: Option<usize>,
     menu: Option<MenuCtx>,
     /// The open cell editor (inline or dialog).
@@ -171,6 +181,15 @@ struct State {
     fields_draft: Option<(u64, Vec<String>)>,
 }
 
+impl State {
+    /// Drops the views `ids`, keeping what their drawers have not saved.
+    fn drop_views(&mut self, ids: &[u64]) {
+        for mut v in self.views.extract_if(.., |v| ids.contains(&v.id)).filter(|v| v.peek.dirty()) {
+            self.kept_drafts.insert((v.session.clone(), v.db.clone(), v.coll.clone()), std::mem::take(&mut v.peek));
+        }
+    }
+}
+
 /// A delete waiting for its confirmation: namespace, `_id`s, what to do afterwards.
 struct DeleteJob {
     session: String,
@@ -178,6 +197,10 @@ struct DeleteJob {
     coll: String,
     ids: Vec<String>,
     done: Box<dyn FnOnce(&AppWindow) + Send>,
+    /// The dialog's title, action and the name to type.
+    dialog: (Msg, Msg, String),
+    /// Confirmed again after no copy could be kept for undo.
+    without_copy: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -395,6 +418,13 @@ impl CollectionTabs {
         lock(&self.st).edits.count()
     }
 
+    /// Drawers with unsaved changes, of one session or of all.
+    pub fn unsaved_drafts(&self, session: Option<&str>) -> usize {
+        let of = |s: &str| session.is_none_or(|w| w == s);
+        let st = lock(&self.st);
+        st.views.iter().filter(|v| of(&v.session) && v.peek.dirty()).count() + st.kept_drafts.keys().filter(|k| of(&k.0)).count()
+    }
+
     /// Staged cell edits of `session` (disconnect confirmation).
     pub fn pending_count_of(&self, session: &str) -> usize {
         lock(&self.st).edits.count_of(session)
@@ -542,7 +572,7 @@ impl CollectionTabs {
         let (id, created, evicted, pending_filter, focus, edit_gone) = {
             let mut st = lock(&self.st);
             let (id, created, evicted) = st.cache.get_or_create(&t.session, &t.db, &t.coll, t.version);
-            st.views.retain(|v| !evicted.contains(&v.id));
+            st.drop_views(&evicted);
             if st.menu.as_ref().is_some_and(|m| evicted.contains(&m.tab)) {
                 st.menu = None;
             }
@@ -557,6 +587,7 @@ impl CollectionTabs {
                 let ns = layout_ns(&t.session, &t.db, &t.coll);
                 let saved = load_layout(self.prefs.get(LAYOUT_KEY).as_deref(), &ns).unwrap_or_default();
                 let seeded = st.seeded.take(&t.session, &t.db, &t.coll).unwrap_or_default();
+                let peek = st.kept_drafts.remove(&(t.session.clone(), t.db.clone(), t.coll.clone())).unwrap_or_default();
                 st.views.push(CollView {
                     id,
                     session: t.session.clone(),
@@ -577,8 +608,10 @@ impl CollectionTabs {
                     quick_error: false,
                     editor: None,
                     indexed: HashSet::new(),
-                    peek: PeekState::default(),
+                    peek,
                     loaded_once: false,
+                    rows_projected: false,
+                    load_projected: false,
                     load_started: None,
                     filter: String::new(),
                     page: 1,
@@ -594,6 +627,8 @@ impl CollectionTabs {
                     generation: 0,
                     loading: false,
                     load_task: None,
+                    count_task: None,
+                    count_generation: 0,
                 });
             }
             st.shown = Some(id);
@@ -652,6 +687,7 @@ impl CollectionTabs {
             let removed = st.cache.dispose_session(s);
             st.views.retain(|v| !removed.contains(&v.id));
             st.edits.drop_session(s);
+            st.kept_drafts.retain(|(session, _, _), _| session != s);
             if st.shown.is_some_and(|id| removed.contains(&id)) {
                 st.shown = None;
             }

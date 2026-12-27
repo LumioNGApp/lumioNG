@@ -6,13 +6,14 @@
 
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use base64::Engine as _;
 use lumio_core::services::gridfs::{gridfs_download, gridfs_preview_bytes, GridfsDownloadProgress};
-use lumio_core::services::{import_export, query};
-use lumio_core::state::AppState;
+use lumio_core::services::query;
+use lumio_core::state::{with_run_cancel, AppState};
 use lumio_core::Sink;
 use lumio_domain::docid::id_json;
 use lumio_domain::gridfs_files::{escape_regex_literal, to_gridfs_file_row, GridfsFileRow};
@@ -63,8 +64,45 @@ pub fn default_download_path(filename: &str) -> String {
     let dir = dirs::download_dir().or_else(dirs::home_dir).unwrap_or_default();
     let name = if filename.is_empty() { "download" } else { filename };
     // The name comes from the database: keep only its last path component.
-    let name = std::path::Path::new(name).file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_else(|| "download".into());
-    dir.join(name).to_string_lossy().into_owned()
+    let name = name.rsplit(['/', '\\']).next().filter(|n| !matches!(*n, "" | "." | "..")).unwrap_or("download");
+    free_path(&dir, &lumio_domain::export_plan::safe_file_name(name)).to_string_lossy().into_owned()
+}
+
+/// Image bytes on their way to the decoder: a new file with an unguessable name, readable by this
+/// account only and removed on drop.
+struct PreviewFile(std::path::PathBuf);
+
+impl PreviewFile {
+    fn create(bytes: &[u8]) -> std::io::Result<Self> {
+        use std::io::Write;
+        let mut name = [0; 16];
+        getrandom::fill(&mut name).map_err(|e| std::io::Error::other(e.to_string()))?;
+        let path = std::env::temp_dir().join(format!("lumio-preview-{:032x}", u128::from_le_bytes(name)));
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut opts, 0o600);
+        let mut f = opts.open(&path)?;
+        let file = PreviewFile(path);
+        f.write_all(bytes)?;
+        Ok(file)
+    }
+}
+
+impl Drop for PreviewFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// `dir/name`, or `name (1)`, `name (2)`… when that file exists.
+fn free_path(dir: &std::path::Path, name: &str) -> std::path::PathBuf {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    let taken = (1..1000).map(|n| dir.join(format!("{stem} ({n}){ext}")));
+    std::iter::once(dir.join(name)).chain(taken).find(|p| !p.exists()).unwrap_or_else(|| dir.join(name))
 }
 
 #[derive(Default)]
@@ -84,6 +122,7 @@ struct Download {
     active: bool,
     done: u64,
     total: Option<u64>,
+    cancel: Arc<AtomicBool>,
 }
 
 #[derive(Default)]
@@ -168,6 +207,9 @@ impl Gridfs {
     pub fn close_session(&self, session: &str) {
         let mut st = lock(&self.st);
         st.tabs.retain(|b, _| b.session != session);
+        if st.download.active && st.download.target.as_ref().is_some_and(|(b, _)| b.session == session) {
+            st.download.cancel.store(true, Ordering::SeqCst);
+        }
         if st.shown.as_ref().is_some_and(|b| b.session == session) {
             st.shown = None;
         }
@@ -315,14 +357,12 @@ impl Gridfs {
                 if image {
                     // Slint decodes images from files: write the bytes to a temp file.
                     let bytes = base64::engine::general_purpose::STANDARD.decode(b64.trim()).map_err(|e| raw(e.to_string()))?;
-                    let path = std::env::temp_dir().join(format!("lumio-gridfs-preview-{}", std::process::id()));
-                    std::fs::write(&path, bytes).map_err(|e| raw(e.to_string()))?;
-                    Ok(Err(path))
+                    Ok(Err(PreviewFile::create(&bytes).map_err(|e| raw(e.to_string()))?))
                 } else {
                     Ok(Ok(base64_to_utf8_text(&b64).unwrap_or_default()))
                 }
             },
-            move |ui, res: Result<Result<String, std::path::PathBuf>, Msg>| {
+            move |ui, res: Result<Result<String, PreviewFile>, Msg>| {
                 if lock(&me.st).preview.is_none() {
                     return; // closed meanwhile
                 }
@@ -330,7 +370,7 @@ impl Gridfs {
                 g.set_preview_loading(false);
                 match res {
                     Ok(Ok(text)) => g.set_preview_text(text.into()),
-                    Ok(Err(path)) => match slint::Image::load_from_path(&path) {
+                    Ok(Err(file)) => match slint::Image::load_from_path(&file.0) {
                         Ok(img) => g.set_preview_image(img),
                         Err(_) => g.set_preview_kind("unsupported".into()),
                     },
@@ -364,21 +404,21 @@ impl Gridfs {
         if path.is_empty() {
             return;
         }
-        let target = {
+        let (b, row, id, cancel) = {
             let mut st = lock(&self.st);
             if st.download.active {
                 return;
             }
-            let Some(t) = st.download.target.clone() else { return };
+            let Some((b, row)) = st.download.target.clone() else { return };
+            let Some(id) = id_json(&row.doc) else { return };
+            st.download.cancel = Arc::default();
             st.download.active = true;
             st.download.done = 0;
-            st.download.total = t.1.length.map(|l| l as u64);
-            t
+            st.download.total = row.length.map(|l| l as u64);
+            (b, row, id, st.download.cancel.clone())
         };
         g.set_download_open(false);
         self.push(&ui);
-        let (b, row) = target;
-        let Some(id) = id_json(&row.doc) else { return };
         let total = row.length.map_or(0, |l| l as u64);
         // Listed in the status bar's background tasks (the tab may be closed meanwhile).
         let canceller = self.clone();
@@ -398,7 +438,7 @@ impl Gridfs {
         });
         let (core, me, dest) = (self.b.core.clone(), self.clone(), path.clone());
         self.b.run(
-            async move { gridfs_download(b.session, b.db, b.bucket, id, total, dest, progress, core.state::<AppState>()).await },
+            with_run_cancel(cancel, async move { gridfs_download(b.session, b.db, b.bucket, id, total, dest, progress, core.state::<AppState>()).await }),
             move |ui, res| {
                 lock(&me.st).download = Download::default();
                 me.push(ui);
@@ -418,16 +458,7 @@ impl Gridfs {
     }
 
     fn cancel_download(&self) {
-        let session = {
-            let st = lock(&self.st);
-            if !st.download.active {
-                return;
-            }
-            st.download.target.as_ref().map(|(b, _)| b.session.clone())
-        };
-        let Some(session) = session else { return };
-        let core = self.b.core.clone();
-        self.b.run(async move { import_export::cancel_export(session, core.state::<AppState>()).await }, |_, _| {});
+        lock(&self.st).download.cancel.store(true, Ordering::SeqCst);
     }
 
     /// Pushes the shown bucket and the download state. UI thread only.
@@ -497,6 +528,17 @@ mod tests {
     fn downloads_default_to_the_file_name_in_the_download_folder() {
         let p = default_download_path("../../etc/passwd");
         assert!(p.ends_with("passwd") && !p.contains(".."), "{p}");
-        assert!(default_download_path("").ends_with("download"));
+        assert!(default_download_path("").contains("download"));
+        let dir = std::env::temp_dir().join(format!("lumio-free-path-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("a.txt"), "x").unwrap();
+        assert_eq!(free_path(&dir, "a.txt"), dir.join("a (1).txt"));
+        assert_eq!(free_path(&dir, "b.txt"), dir.join("b.txt"));
+        let _ = std::fs::remove_dir_all(&dir);
+        let kept = PreviewFile::create(b"x").unwrap();
+        let path = kept.0.clone();
+        assert!(path.exists());
+        drop(kept);
+        assert!(!path.exists());
     }
 }

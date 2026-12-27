@@ -3,11 +3,27 @@
 //! the write requests for staged edits / deletes, the undo entry of a committed edit (the stack
 //! itself is app-wide: `controllers/undo.rs`).
 
+use lumio_core::services::query;
+use lumio_core::state::AppState;
 use lumio_domain::celledit::{build_set_update, commit_modal_value, is_inline_editable, is_modal_editable, rebuild_value, seed_modal_edit_text};
+use lumio_domain::doc::Doc;
 use lumio_domain::extjson::clipboard_text_of;
 use lumio_domain::pending_edits::PendingEdit;
+use lumio_domain::schema::{get_by_path, is_dotted_field};
 use lumio_domain::undo::{CellUndo, UndoKind};
 use serde_json::{json, Value};
+
+use crate::msg::{error_msg, msg, raw};
+use crate::Msg;
+
+/// The stored document with `_id` `id_json` of `(session, db, coll)`, whole: grid rows may be projected.
+pub async fn fetch_doc(core: lumio_core::Core, (s, d, c): (String, String, String), id_json: String) -> Result<Doc, Msg> {
+    match query::find_by_id(s, d, c, id_json, core.clone(), core.state::<AppState>()).await {
+        Ok(Some(t)) => serde_json::from_str(&t).map_err(|e| raw(e.to_string())),
+        Ok(None) => Err(msg("undo_gone", &[])),
+        Err(e) => Err(error_msg(&e)),
+    }
+}
 
 /// How a cell is edited.
 #[derive(Debug, Clone, PartialEq)]
@@ -18,6 +34,14 @@ pub enum EditKind {
     Modal,
     /// A missing field: the text becomes a string.
     NewString,
+}
+
+/// [`edit_seed`] of the cell at `path`; `None` also for a field name with a dot (`$set` cannot reach it).
+pub fn cell_seed(doc: &Doc, path: &str) -> Option<(String, EditKind)> {
+    if is_dotted_field(doc, path) {
+        return None;
+    }
+    edit_seed(path, get_by_path(doc, path))
 }
 
 /// The dialog's start text and kind; `None` when the cell cannot be edited (`_id`, dates, binary…).
@@ -55,9 +79,15 @@ pub fn ids_filter(ids: &[String]) -> Option<String> {
     Some(json!({ "_id": { "$in": ids? } }).to_string())
 }
 
-/// The `update_one` of a staged edit: `(filter, update)`.
+/// The `update_one` of a staged edit: `(filter, update)`. It matches only while the stored value is the
+/// one that was edited, so a change made meanwhile is never overwritten.
 pub fn commit_request(e: &PendingEdit) -> Option<(String, String)> {
-    Some((id_filter(&e.id_json)?, build_set_update(&e.path, &e.after)))
+    let id: Value = serde_json::from_str(&e.id_json).ok()?;
+    let unchanged = match &e.before {
+        Some(v) => json!({ "$eq": v }),
+        None => json!({ "$exists": false }),
+    };
+    Some((json!({ "_id": id, e.path.as_str(): unchanged }).to_string(), build_set_update(&e.path, &e.after)))
 }
 
 /// The cell undo entry of a committed edit.
@@ -68,6 +98,14 @@ pub fn cell_undo(e: &PendingEdit) -> UndoKind {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_field_name_with_a_dot_is_not_editable() {
+        let d = json!({ "a.b": "x", "c": { "d": "y" } });
+        let d = d.as_object().unwrap();
+        assert_eq!(cell_seed(d, "a.b"), None);
+        assert!(cell_seed(d, "c.d").is_some() && cell_seed(d, "new").is_some());
+    }
 
     #[test]
     fn edit_seed_and_value_keep_the_bson_type() {
@@ -91,7 +129,9 @@ mod tests {
     fn write_requests() {
         let e = PendingEdit { id_json: r#"{"$oid":"64b000000000000000000001"}"#.into(), path: "a.b".into(), before: Some(json!(1)), after: json!(2) };
         let (f, u) = commit_request(&e).unwrap();
-        assert_eq!(f, r#"{"_id":{"$oid":"64b000000000000000000001"}}"#);
+        assert_eq!(f, r#"{"_id":{"$oid":"64b000000000000000000001"},"a.b":{"$eq":1}}"#);
+        let (f, _) = commit_request(&PendingEdit { before: None, ..e.clone() }).unwrap();
+        assert_eq!(f, r#"{"_id":{"$oid":"64b000000000000000000001"},"a.b":{"$exists":false}}"#);
         assert_eq!(u, r#"{"$set":{"a.b":2}}"#);
         let UndoKind::Cell(c) = cell_undo(&e) else { panic!() };
         assert_eq!((c.before, c.after), (Some(json!(1)), Some(json!(2))));

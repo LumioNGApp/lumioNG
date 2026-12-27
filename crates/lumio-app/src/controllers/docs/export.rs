@@ -13,14 +13,16 @@
 pub const EXPORT_FORMAT_KEY: &str = "export-format";
 /// Prefs key of the last "include metadata" choice.
 pub const EXPORT_METADATA_KEY: &str = "export-include-metadata";
+/// Prefs key of the last SQL dialect: "ansi" | "mysql".
+pub const EXPORT_DIALECT_KEY: &str = "export-sql-dialect";
 
 /// The file text of an in-memory export: CSV, SQL (table = `coll`) or
 /// an Extended JSON array (also for any other format: BSON is not offered for rows in memory).
-pub fn memory_text(format: &str, docs: &[lumio_domain::doc::Doc], coll: &str) -> String {
-    use lumio_domain::exporter::{to_csv, to_json_array, to_sql};
+pub fn memory_text(format: &str, mysql: bool, docs: &[lumio_domain::doc::Doc], coll: &str) -> String {
+    use lumio_domain::exporter::{to_csv, to_json_array, to_sql, SqlDialect};
     match format {
         "csv" => to_csv(docs),
-        "sql" => to_sql(docs, coll),
+        "sql" => to_sql(docs, coll, if mysql { SqlDialect::MySql } else { SqlDialect::Ansi }),
         _ => to_json_array(docs),
     }
 }
@@ -42,11 +44,12 @@ use std::sync::{Arc, Mutex};
 use lumio_core::error::AppError;
 use lumio_core::services::import_export::{self as ie, ExportProgress, ExportSource};
 use lumio_core::services::{index, stats};
-use lumio_core::state::AppState;
+use lumio_core::sql_export::SqlDialect;
+use lumio_core::state::{with_run_cancel, AppState};
 use lumio_core::{Core, Sink};
 use lumio_domain::collection_metadata::{build_metadata_bundle, metadata_path_for};
 use lumio_domain::doc::Doc;
-use lumio_domain::export_plan::{aggregate_progress, build_export_projection, build_targets, count_lossy_export_fields, export_file_name, filter_pick_tree, matches_filter, pick_columns, target_key, ExportColumn, LossyFormat, PickDb, ProgressRow};
+use lumio_domain::export_plan::{aggregate_progress, build_export_projection, build_targets, count_lossy_export_fields, export_file_names, filter_pick_tree, matches_filter, pick_columns, target_key, ExportColumn, LossyFormat, PickDb, ProgressRow};
 use lumio_domain::extjson::BsonType;
 use slint::{ComponentHandle, ModelRc, VecModel};
 
@@ -86,7 +89,7 @@ struct Job {
 }
 
 pub struct ExportState {
-    session: String,
+    pub(super) session: String,
     scope: Option<Scope>,
     dbs: Vec<PickDb>,
     checked: HashSet<String>,
@@ -95,7 +98,7 @@ pub struct ExportState {
     columns_checked: HashSet<String>,
     phase: &'static str,
     jobs: Arc<Mutex<Vec<Job>>>,
-    cancel: Arc<AtomicBool>,
+    pub(super) cancel: Arc<AtomicBool>,
     error: Option<Msg>,
     /// Rows shown in the picker (pick: db/coll keys; scoped: column paths).
     shown: Vec<(i32, String, String)>,
@@ -123,12 +126,12 @@ fn ext_of(format: &str) -> &'static str {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn export_one(core: &Core, format: &str, session: &str, db: &str, coll: &str, source: ExportSource, path: String, sink: Sink<ExportProgress>) -> Result<u64, AppError> {
+async fn export_one(core: &Core, format: &str, mysql: bool, session: &str, db: &str, coll: &str, source: ExportSource, path: String, sink: Sink<ExportProgress>) -> Result<u64, AppError> {
     let (s, d, c, st) = (session.to_string(), db.to_string(), coll.to_string(), core.state::<AppState>());
     match format {
         "csv" => ie::export_csv_progress(s, d, c, source, path, sink, st).await,
         "bson" => ie::export_bson_progress(s, d, c, source, path, sink, st).await,
-        "sql" => ie::export_sql_progress(s, d, c, source, path, sink, st).await,
+        "sql" => ie::export_sql_progress(s, d, c, source, path, if mysql { SqlDialect::MySql } else { SqlDialect::Ansi }, sink, st).await,
         _ => ie::export_json_progress(s, d, c, source, path, sink, st).await,
     }
 }
@@ -197,6 +200,7 @@ impl Docs {
         };
         let is_memory = memory.is_some();
         let is_query = source.is_some();
+        let mysql = prefs.and_then(|p| p.get(EXPORT_DIALECT_KEY)).as_deref() == Some("mysql");
         let include_metadata = prefs.and_then(|p| p.get(EXPORT_METADATA_KEY)).as_deref() == Some("true");
         let file = scope.as_ref().map(|s| format!("{}.{format}", s.coll)).unwrap_or_default();
         *lock(&self.export) = Some(ExportState {
@@ -221,6 +225,7 @@ impl Docs {
             g.set_summary(summary.into());
             g.set_file(file.into());
             g.set_format(format.into());
+            g.set_mysql(mysql);
             g.set_include_metadata(include_metadata);
             g.set_has_picker(picker::AVAILABLE);
             g.set_memory(is_memory);
@@ -287,14 +292,9 @@ impl Docs {
         g.on_start(move || me.start_export());
         let me = self.clone();
         g.on_cancel(move || {
-            let session = {
-                let st = lock(&me.export);
-                let Some(s) = st.as_ref().filter(|s| s.phase == "running") else { return };
+            if let Some(s) = lock(&me.export).as_ref().filter(|s| s.phase == "running") {
                 s.cancel.store(true, Ordering::SeqCst);
-                s.session.clone()
-            };
-            let core = me.b.core.clone();
-            me.b.run(async move { ie::cancel_export(session, core.state::<AppState>()).await }, |_, _| {});
+            }
         });
         let me = self.clone();
         g.on_background(move || {
@@ -376,10 +376,11 @@ impl Docs {
         let Some(ui) = self.b.ui.upgrade() else { return };
         let g = ui.global::<ExportUi>();
         let format = ext_of(&g.get_format()).to_string();
-        let metadata = g.get_include_metadata();
+        let (metadata, mysql) = (g.get_include_metadata(), g.get_mysql());
         if let Some(p) = self.prefs.get() {
             p.set(EXPORT_FORMAT_KEY, &format);
             p.set(EXPORT_METADATA_KEY, if metadata { "true" } else { "false" });
+            p.set(EXPORT_DIALECT_KEY, if mysql { "mysql" } else { "ansi" });
         }
         type Plan = (String, String, ExportSource, String);
         let plan: Result<Vec<Plan>, Msg> = {
@@ -394,10 +395,12 @@ impl Docs {
                     } else if dir.is_empty() {
                         Err(msg("export_wizard_no_folder", &[]))
                     } else {
+                        let names = export_file_names(&targets, &format);
                         Ok(targets
                             .into_iter()
-                            .map(|t| {
-                                let path = format!("{dir}/{}", export_file_name(&t.db, &t.coll, &format));
+                            .zip(names)
+                            .map(|(t, name)| {
+                                let path = format!("{dir}/{name}");
                                 (t.db, t.coll, ExportSource::find(Some("{}".into()), None, None), path)
                             })
                             .collect())
@@ -412,7 +415,7 @@ impl Docs {
                         let selected: Vec<&str> = sc.columns.iter().filter(|c| s.columns_checked.contains(&c.path)).map(|c| c.path.as_str()).collect();
                         let source = match &s.source {
                             Some(q) => query_source(q, &all, &selected),
-                            None => ExportSource::find(Some(sc.filter.clone()), sc.sort.clone(), build_export_projection(&all, &selected)),
+                            None => ExportSource::find(Some(sc.filter.clone()), sc.sort.clone().or_else(|| Some(r#"{"_id":1}"#.into())), build_export_projection(&all, &selected)),
                         };
                         Ok(vec![(sc.db.clone(), sc.coll.clone(), source, file)])
                     }
@@ -453,17 +456,8 @@ impl Docs {
             many => crate::msg::text_now(&ui.get_language_key(), "jobs_collections", &[&many.len().to_string()]),
         };
         let job = {
-            let (core, rt, cancel, session) = (self.b.core.clone(), self.b.clone(), cancel.clone(), session.clone());
-            self.register_job(
-                &ui,
-                "jobs_export_label",
-                &target,
-                Some(Box::new(move || {
-                    cancel.store(true, Ordering::SeqCst);
-                    let (core, session) = (core.clone(), session.clone());
-                    rt.run(async move { ie::cancel_export(session, core.state::<AppState>()).await }, |_, _| {});
-                })),
-            )
+            let cancel = cancel.clone();
+            self.register_job(&ui, "jobs_export_label", &target, Some(Box::new(move || cancel.store(true, Ordering::SeqCst))))
         };
         let core = self.b.core.clone();
         let weak = ui.as_weak();
@@ -478,7 +472,7 @@ impl Docs {
         };
         let (jobs_after, cancel_after) = (jobs.clone(), cancel.clone());
         self.b.run(
-            async move {
+            with_run_cancel(cancel.clone(), async move {
                 for (i, (db, coll, source, path)) in plan.into_iter().enumerate() {
                     if cancel.load(Ordering::SeqCst) {
                         break;
@@ -500,10 +494,10 @@ impl Docs {
                     let res = match &memory {
                         // Rows in memory: serialize the chosen columns, no backend query.
                         Some(docs) => {
-                            let text = memory_text(&format, &pick_columns(docs, &selected_columns), &coll);
+                            let text = memory_text(&format, mysql, &pick_columns(docs, &selected_columns), &coll);
                             ie::write_text_file(path.clone(), text).map(|()| docs.len() as u64)
                         }
-                        None => export_one(&core, &format, &session, &db, &coll, source, path.clone(), sink).await,
+                        None => export_one(&core, &format, mysql, &session, &db, &coll, source, path.clone(), sink).await,
                     };
                     let meta_err = match (&res, metadata && memory.is_none() && !is_query) {
                         (Ok(_), true) => write_metadata(&core, &session, &db, &coll, &path).await.err(),
@@ -526,7 +520,7 @@ impl Docs {
                     }
                     let _ = weak.upgrade_in_event_loop(refresh());
                 }
-            },
+            }),
             move |ui, ()| {
                 let rows = lock(&jobs_after).clone();
                 let (ok, fail) = (rows.iter().filter(|j| j.status == "done").count(), rows.iter().filter(|j| j.status == "error").count());
@@ -633,13 +627,14 @@ mod tests {
     #[test]
     fn memory_text_serializes_the_given_rows() {
         let docs = vec![doc(json!({"_id": 1, "a": 1}))];
-        assert!(memory_text("sql", &docs, "results").contains("CREATE TABLE \"results\""));
-        let json_text = memory_text("json", &docs, "results");
+        assert!(memory_text("sql", false, &docs, "results").contains("CREATE TABLE \"results\""));
+        assert!(memory_text("sql", true, &docs, "results").contains("CREATE TABLE `results`"));
+        let json_text = memory_text("json", false, &docs, "results");
         let back: Vec<serde_json::Value> = serde_json::from_str(&json_text).unwrap();
         assert_eq!(back, vec![json!({"_id": 1, "a": 1})]);
-        assert!(memory_text("csv", &docs, "results").starts_with("_id,a"));
+        assert!(memory_text("csv", false, &docs, "results").starts_with("_id,a"));
         // BSON is never offered for rows in memory: anything else is JSON.
-        assert_eq!(memory_text("bson", &docs, "results"), json_text);
+        assert_eq!(memory_text("bson", false, &docs, "results"), json_text);
     }
 
     #[test]

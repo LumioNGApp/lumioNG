@@ -367,6 +367,24 @@ fn document_tabs_headless() {
     assert!(!crate::bridge::lock(&docs.forms).map.contains_key(&c));
     nav.activate_work(a);
 
+    // a_grid_row_is_reread_before_it_opens: it may lack hidden columns that a replace would delete
+    let tabs_before = n.get_work_tabs().row_count();
+    docs.request_document(&sid, "shop", "orders", DocMode::Edit, Some(doc(77)));
+    assert_eq!(n.get_work_tabs().row_count(), tabs_before, "waits for the stored document");
+    let ns = (sid.clone(), "shop".to_string(), "orders".to_string());
+    super::open_fetched(ui, nav, &ns, DocMode::Edit, Err(crate::msg::msg("undo_gone", &[])));
+    assert_eq!(n.get_work_tabs().row_count(), tabs_before);
+    super::open_fetched(ui, nav, &ns, DocMode::Edit, Ok(doc(77)));
+    assert_eq!(n.get_work_tabs().row_count(), tabs_before + 1);
+    // a_save_refused_for_a_changed_document_overwrites_only_when_repeated
+    let changed = || lumio_core::error::AppError::Query(lumio_core::services::mutation::DOCUMENT_CHANGED.into());
+    assert!(docs.save_refused(ui, changed()).is_some_and(|e| e.contains("77")), "the opened document is expected");
+    assert_eq!(f.get_error().key, crate::msg::DOCUMENT_CHANGED_KEY);
+    assert_eq!(docs.save_refused(ui, lumio_core::error::AppError::NotConnected), None, "told once: saving again overwrites");
+    assert!(docs.save_refused(ui, changed()).is_some(), "another failure disarms it");
+    find(ui, "Cancel", AccessibleRole::Button).invoke_accessible_default_action();
+    nav.activate_work(a);
+
     // saving_closes_the_tab_and_resets_the_collection_view (onsaved: bumpCollection + closeWork)
     let version = || nav.snapshot().nav(&sid).map_or(0, |s| s.collection_version("shop", "orders"));
     let before = version();
@@ -565,6 +583,24 @@ fn collection_admin_screen_headless() {
     a.invoke_remove_field(1);
     assert_eq!(a.get_create_fields().row_count(), 1);
     assert_eq!(a.get_create_fields().row_data(0).unwrap().field, "email", "the kept row keeps its text");
+    // A TTL box ticked without a value is refused, never sent as 0 (which deletes documents).
+    a.set_create_ttl_on(true);
+    a.invoke_create();
+    assert_eq!(a.get_create_error().key, "index_ttl_invalid");
+    assert!(!a.get_busy());
+    // Closing the form forgets its options: they must not reach the next index.
+    a.set_create_partial("{}".into());
+    a.set_create_unique(true);
+    a.invoke_create_cancel();
+    assert!(!a.get_create_open() && !a.get_create_ttl_on() && !a.get_create_unique());
+    assert_eq!((a.get_create_ttl().as_str(), a.get_create_partial().as_str()), ("", ""));
+    assert_eq!(a.get_create_fields().row_data(0).unwrap().field, "");
+    a.set_create_ttl_on(true);
+    docs.show_admin(Some(("s1".into(), "shop".into(), "users".into(), "indexes")));
+    assert!(!a.get_create_ttl_on(), "another collection starts with a clean form");
+    docs.show_admin(Some(("s1".into(), "shop".into(), "orders".into(), "indexes")));
+    a.set_create_open(true);
+    a.invoke_field_edited(0, "email".into());
     a.invoke_create();
     assert_eq!(a.get_create_error().key, "", "valid fields go to the server");
     assert!(a.get_busy());
@@ -595,6 +631,15 @@ fn collection_admin_screen_headless() {
 
     // ---- validator: JSON must be an object before testing or saving ---------------------------
     a.set_tab("info".into());
+    a.invoke_edit_validator();
+    assert!(!a.get_validator_open(), "not before the stored validator is known");
+    docs.options_loaded(ui, Some("constraint"), Some("errorAndLog"), Some("{\"a\":1}".into()));
+    a.invoke_edit_validator();
+    assert!(a.get_v_blocked(), "the server refuses changes at this level");
+    a.invoke_validator_save();
+    assert!(!ui.global::<GateUi>().get_open());
+    assert_eq!(a.get_validator_levels().row_data(a.get_validator_level() as usize).unwrap(), "constraint");
+    docs.options_loaded(ui, None, None, None);
     a.invoke_edit_validator();
     assert!(a.get_validator_open());
     assert_eq!(a.get_validator_text(), "{}");
@@ -741,6 +786,7 @@ fn validator_tree_and_open_violators_headless() {
     let a = ui.global::<AdminUi>();
     show_pane(ui, "collection", "info");
     docs.show_admin(Some(("s1".into(), "shop".into(), "orders".into(), "info")));
+    docs.options_loaded(ui, None, None, None);
     a.invoke_edit_validator();
     assert_eq!(a.get_validator_tab(), "tree");
     assert_eq!(a.get_v_rows().row_count(), 0);
@@ -848,7 +894,7 @@ fn all_matching_items_act_on_every_matching_document() {
         (n, p)
     });
     assert_eq!((total, page.len()), (100, 50));
-    h.tabs.apply(ui, id, 2, Some(Ok(total as usize)), Ok(PageResult { docs: page, used_skip: 0, loaded: None }), 1);
+    h.tabs.apply_both(ui, id, 2, Some(Ok(total as usize)), Ok(PageResult { docs: page, used_skip: 0, loaded: None }), 1);
     assert_eq!((c.get_total(), c.get_table_rows().row_count()), (100, 50), "the tab shows the filter applied");
 
     // Menu labels: "All matching filter…" carries no page count; "Selected (n)" is the selection.
@@ -946,7 +992,7 @@ fn show_all_loads_every_matching_document() {
         let id = h.tabs.shown_id().expect("collection tab");
         let (req, generation) = h.tabs.last_load(id).expect("tab");
         let page = h._rt.block_on(fetch_page(core.clone(), req, lumio_core::Sink::noop())).unwrap();
-        h.tabs.apply(ui, id, generation, count.map(Ok), Ok(page), 1);
+        h.tabs.apply_both(ui, id, generation, count.map(Ok), Ok(page), 1);
     };
 
     h.nav.select_collection(&sid, DB, COLL);
@@ -989,7 +1035,7 @@ fn show_all_progress_cancel_and_error_headless() {
     let c = ui.global::<CollUi>();
     let raw = |n: usize| (0..n).map(|i| serde_json::value::RawValue::from_string(format!(r#"{{"_id":{i}}}"#)).unwrap()).collect::<Vec<_>>();
     let (_, gen) = h.tabs.last_load(id).unwrap();
-    h.tabs.apply(ui, id, gen, Some(Ok(300)), Ok(PageResult { docs: raw(50), used_skip: 0, loaded: None }), 1);
+    h.tabs.apply_both(ui, id, gen, Some(Ok(300)), Ok(PageResult { docs: raw(50), used_skip: 0, loaded: None }), 1);
     assert!(!c.get_busy() && c.get_table_rows().row_count() == 50);
 
     // Show all starts: still paged, busy, nothing read yet.
@@ -1008,14 +1054,14 @@ fn show_all_progress_cancel_and_error_headless() {
     c.invoke_cancel_load();
     assert!(!c.get_busy() && !c.get_loading_all() && !c.get_all_shown());
     assert_eq!(c.get_table_rows().row_count(), 50);
-    h.tabs.apply(ui, id, gen, None, Ok(PageResult { docs: raw(300), used_skip: 0, loaded: None }), 1);
+    h.tabs.apply_both(ui, id, gen, None, Ok(PageResult { docs: raw(300), used_skip: 0, loaded: None }), 1);
     assert!(!c.get_all_shown());
     assert_eq!(c.get_table_rows().row_count(), 50, "cancelled: the page stays");
 
     // A failed Show all: the state clears, the page stays, the error stays above the grid.
     c.invoke_show_all(true);
     let (_, gen) = h.tabs.last_load(id).unwrap();
-    h.tabs.apply(ui, id, gen, None, Err("over the limit".into()), 1);
+    h.tabs.apply_both(ui, id, gen, None, Err("over the limit".into()), 1);
     assert!(!c.get_busy() && !c.get_loading_all() && !c.get_all_shown());
     assert_eq!(c.get_table_rows().row_count(), 50);
     assert_eq!(c.get_load_error().key, "app_query_failed");
@@ -1025,7 +1071,7 @@ fn show_all_progress_cancel_and_error_headless() {
     c.invoke_show_all(true);
     assert_eq!(c.get_load_error().key, "", "a new load clears the error");
     let (_, gen) = h.tabs.last_load(id).unwrap();
-    h.tabs.apply(ui, id, gen, None, Ok(PageResult { docs: raw(300), used_skip: 0, loaded: None }), 1);
+    h.tabs.apply_both(ui, id, gen, None, Ok(PageResult { docs: raw(300), used_skip: 0, loaded: None }), 1);
     assert!(c.get_all_shown() && !c.get_loading_all() && !c.get_busy());
     assert_eq!(c.get_table_rows().row_count(), 300);
 }
@@ -1168,4 +1214,105 @@ fn long_string_editor_survives_its_context_menu_headless() {
     find(ui, "note", AccessibleRole::TextInput);
     find(ui, "n", AccessibleRole::TextInput).mock_single_click(PointerEventButton::Left);
     assert_eq!(f.get_long_edit(), -1, "a click on another field closes it");
+}
+
+/// The count arrives after the page: rows do not wait for it, and a page past its end is left.
+#[test]
+fn late_counts_stale_rows_and_tree_edits_headless() {
+    use crate::controllers::collection_query::PageResult;
+    use crate::controllers::grid_bridge::{self as gb, View};
+    use crate::CollUi;
+    use lumio_grid::GridAction;
+    let h = harness("latecount");
+    let (ui, tabs) = (&h.ui, &h.tabs);
+    let sid = connected(&h, 36, &[("shop", &["orders"])]);
+    h.nav.select_collection(&sid, "shop", "orders");
+    let id = tabs.shown_id().expect("collection tab");
+    let c = ui.global::<CollUi>();
+    let page = |from: usize, n: usize| {
+        let docs = (from..from + n).map(|i| serde_json::value::RawValue::from_string(format!(r#"{{"_id":{i},"name":"n{i}","a.b":1}}"#)).unwrap()).collect();
+        Ok(PageResult { docs, used_skip: 0, loaded: None })
+    };
+    let gen = || tabs.last_load(id).unwrap().1;
+    tabs.apply(ui, id, gen(), page(0, 50), 1);
+    assert_eq!((c.get_table_rows().row_count(), c.get_busy()), (50, false), "rows show before the count");
+    tabs.apply_count(ui, id, 1, Ok(60));
+    assert_eq!((c.get_total(), c.get_page_count()), (60, 2));
+
+    // Paging on keeps the running count; an outdated one is dropped.
+    c.invoke_go_to_page(2);
+    tabs.apply_count(ui, id, 0, Ok(7));
+    assert_eq!(c.get_total(), 60);
+    tabs.apply(ui, id, gen(), page(50, 0), 1);
+    let before = gen();
+    tabs.apply_count(ui, id, 1, Ok(50));
+    assert_eq!((c.get_page(), gen()), (1, before + 1), "back to the last page, loaded again");
+    tabs.apply(ui, id, gen(), page(0, 3), 1);
+
+    // A late count does not end a running Show all.
+    c.invoke_go_to_page(1);
+    c.invoke_show_all(true);
+    let running = gen();
+    tabs.apply_count(ui, id, 1, Ok(0));
+    assert_eq!((gen(), c.get_loading_all()), (running, true));
+    c.invoke_cancel_load();
+
+    // A menu left open while a new page arrives does not act on the document now on its row.
+    tabs.grid_action(id, View::Table, GridAction::ContextMenu { row: 0, path: Some("name".into()), x: 0.0, y: 0.0 });
+    tabs.command("refresh");
+    tabs.apply(ui, id, gen(), page(10, 3), 1);
+    c.invoke_menu_action("edit".into());
+    assert!(gb::inline_edit(id).is_none());
+
+    // A field name with a dot shows its value and refuses edits.
+    tabs.grid_action(id, View::Table, GridAction::EditCell { row: 0, path: "a.b".into() });
+    assert!(gb::inline_edit(id).is_none() && !c.get_edit_open());
+
+    // The Tree view edits a scalar in the dialog.
+    c.invoke_set_view(View::Tree.as_i32());
+    tabs.grid_action(id, View::Tree, GridAction::ContextMenu { row: 0, path: Some("name".into()), x: 0.0, y: 0.0 });
+    c.invoke_menu_action("edit".into());
+    assert!(c.get_edit_open() && gb::inline_edit(id).is_none());
+    assert_eq!(c.get_edit_text(), "n10");
+}
+
+/// Closing a changed document asks first; an edited validator is kept while its pane is away.
+#[test]
+fn unsaved_documents_and_validators_are_not_dropped_headless() {
+    use crate::{AdminUi, ServerUi};
+    let h = harness("unsaved");
+    let (ui, docs, nav) = (&h.ui, &h.docs, &h.nav);
+    let sid = connected(&h, 37, &[("shop", &["orders", "users"])]);
+    let doc = json!({ "_id": 1, "name": "a" });
+    let open = || nav.open_document(Some(&sid), "shop", "orders", DocMode::Edit, Some(doc.as_object().unwrap().clone())).unwrap();
+    let s = ui.global::<ServerUi>();
+
+    let t = open();
+    nav.request_close(t);
+    assert!(!s.get_confirm_open() && docs.unsaved(None) == 0, "nothing changed: closed at once");
+    let t = open();
+    find(ui, "name", AccessibleRole::TextInput).set_accessible_value("b");
+    assert_eq!((docs.unsaved(None), docs.unsaved(Some(&sid)), docs.unsaved(Some("other"))), (1, 1, 0));
+    nav.request_close(t);
+    assert!(s.get_confirm_open() && docs.form_unsaved(t), "asks first");
+    s.invoke_confirm();
+    assert_eq!(docs.unsaved(None), 0);
+    assert!(nav.snapshot().work().iter().all(|w| w.id != t));
+
+    let a = ui.global::<AdminUi>();
+    let pane = |coll: &str| {
+        docs.show_admin(Some((sid.clone(), "shop".into(), coll.into(), "info")));
+        docs.options_loaded(ui, None, None, None);
+    };
+    pane("orders");
+    a.invoke_edit_validator();
+    a.invoke_validator_json_edited(r#"{"p":{"$gt":1}}"#.into());
+    pane("users");
+    assert_eq!((a.get_validator_open(), docs.unsaved(None)), (false, 1));
+    pane("orders");
+    a.invoke_edit_validator();
+    assert!(a.get_validator_text().contains("$gt"), "the edit is resumed");
+    a.set_validator_open(false);
+    docs.show_admin(None);
+    assert_eq!(docs.unsaved(None), 0, "cancelled");
 }

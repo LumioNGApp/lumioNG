@@ -110,7 +110,31 @@ pub struct FormState {
     encrypted: HashSet<String>,
     /// An undo rewrote or removed this very document while the form is open.
     changed_by_undo: bool,
+    /// The last save was refused because the stored document changed: the next one overwrites it.
+    overwrite: bool,
     encrypt: Option<EncryptState>,
+}
+
+impl FormState {
+    fn unsaved(&self) -> bool {
+        self.touched && (self.tree_dirty || !self.tree.valid() || self.baseline.as_ref().is_none_or(|b| b != self.tree.doc()))
+    }
+}
+
+impl Docs {
+    /// Document tab `id` holds changes that were not saved.
+    pub fn form_unsaved(&self, id: WorkId) -> bool {
+        lock(&self.forms).map.get(&id).is_some_and(FormState::unsaved)
+    }
+
+    /// Unsaved document forms and validators, of one session or of all.
+    pub fn unsaved(&self, session: Option<&str>) -> usize {
+        let of = |s: &str| session.is_none_or(|w| w == s);
+        self.stash_validator();
+        let forms = lock(&self.forms).map.values().filter(|f| of(&f.session) && f.unsaved()).count();
+        let open = lock(&self.validator_drafts).keys().filter(|(s, _, _)| of(s) && self.sessions.session_info(s).is_some()).count();
+        forms + open
+    }
 }
 
 /// The "Encrypt with key…" dialog of one field (EncryptValueDialog).
@@ -248,6 +272,7 @@ impl Docs {
             csfle_on: false,
             encrypted: HashSet::new(),
             changed_by_undo: false,
+            overwrite: false,
             encrypt: None,
         };
         lock(&self.forms).map.insert(id, state);
@@ -798,7 +823,8 @@ impl Docs {
                     }
                     Ok(id) => {
                         f.saving = true;
-                        Some(Write { session: f.session.clone(), db: f.db.clone(), coll: f.coll.clone(), id, doc: f.tree.doc().clone(), generation: f.generation, store_plaintext: Vec::new() })
+                        let expected = f.baseline.as_ref().filter(|_| !f.overwrite).and_then(|d| serde_json::to_string(d).ok());
+                        Some(Write { session: f.session.clone(), db: f.db.clone(), coll: f.coll.clone(), id, doc: f.tree.doc().clone(), generation: f.generation, expected, store_plaintext: Vec::new() })
                     }
                 }
             }
@@ -814,7 +840,7 @@ impl Docs {
         let core = self.b.core.clone();
         let me = self.clone();
         let json = serde_json::to_string(&serde_json::Value::Object(w.doc.clone())).unwrap_or_default();
-        let (s, d, c, id, plain) = (w.session.clone(), w.db.clone(), w.coll.clone(), w.id.clone(), w.store_plaintext.clone());
+        let (s, d, c, id, plain, expected) = (w.session.clone(), w.db.clone(), w.coll.clone(), w.id.clone(), w.store_plaintext.clone(), w.expected.clone());
         self.b.run(
             async move {
                 let state = core.state::<AppState>();
@@ -829,7 +855,7 @@ impl Docs {
                         let before = query::find_by_id(s.clone(), d.clone(), c.clone(), id.clone(), core.clone(), state.clone()).await.ok().flatten();
                         let started = Instant::now();
                         let plain = (!plain.is_empty()).then_some(plain);
-                        let res = mutation::replace_document(s, d, c, id, json, plain, state).await;
+                        let res = mutation::replace_document(s, d, c, id, json, expected, plain, state).await;
                         (res.map(|()| (None, before)), started.elapsed())
                     }
                 }
@@ -891,7 +917,9 @@ impl Docs {
             Err(e) => {
                 let Some(tab) = tab else { return };
                 if let Some(f) = lock(&self.forms).map.get_mut(&tab) {
-                    f.error = Some((error_msg(&e), String::new()));
+                    let m = error_msg(&e);
+                    f.overwrite = m.key == crate::msg::DOCUMENT_CHANGED_KEY;
+                    f.error = Some((m, String::new()));
                 }
                 let paths = w.id.as_ref().and(plaintext_required_paths(&crate::msg::raw_error_text(&e)));
                 self.push_form(ui);
@@ -1020,6 +1048,8 @@ pub(super) struct Write {
     id: Option<String>,
     doc: Doc,
     generation: u64,
+    /// The document as it was opened (replace only): refused when the stored one differs.
+    expected: Option<String>,
     /// Encrypted paths confirmed to be stored as plain text.
     store_plaintext: Vec<String>,
 }
@@ -1053,6 +1083,17 @@ impl Docs {
             let new_id = Some("{\"$oid\":\"507f1f77bcf86cd799439099\"}".to_string());
             self.write_done(ui, w, Ok((new_id, None)), std::time::Duration::ZERO);
         }
+    }
+}
+
+#[cfg(test)]
+impl Docs {
+    /// Test hook: the shown form's Save refused by the server with `e`; what the save expected.
+    pub(super) fn save_refused(self: &Arc<Self>, ui: &AppWindow, e: lumio_core::error::AppError) -> Option<String> {
+        let w = self.prepare_save()?;
+        let expected = w.expected.clone();
+        self.write_done(ui, w, Err(e), std::time::Duration::ZERO);
+        expected
     }
 }
 

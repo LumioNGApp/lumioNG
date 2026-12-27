@@ -77,6 +77,8 @@ pub struct Docs {
     pub(crate) import: Mutex<Option<import::ImportState>>,
     pub(crate) export: Mutex<Option<export::ExportState>>,
     pub(crate) admin: Mutex<Option<admin::AdminState>>,
+    /// Edited validators left open when their pane went away, per `(session, db, coll)`.
+    pub(crate) validator_drafts: Mutex<std::collections::HashMap<(String, String, String), validator::ValidatorModel>>,
     pub(crate) db: Mutex<Option<db::DbState>>,
     pub(crate) name: Mutex<Option<db::NameTarget>>,
     on_changed: Mutex<Option<ChangedHook>>,
@@ -112,6 +114,7 @@ impl Docs {
             import: Mutex::new(None),
             export: Mutex::new(None),
             admin: Mutex::new(None),
+            validator_drafts: Mutex::new(std::collections::HashMap::new()),
             db: Mutex::new(None),
             name: Mutex::new(None),
             on_changed: Mutex::new(None),
@@ -161,11 +164,17 @@ impl Docs {
     }
 
     /// Opens a document tab (`Nav::open_document`): Insert with `None` = new, Insert with a document =
-    /// duplicate, Edit = that document.
+    /// duplicate, Edit = that document. A given document is re-read first: grid rows may lack hidden
+    /// columns, and a save replaces the whole document.
     pub fn request_document(&self, session: &str, db: &str, coll: &str, mode: super::nav::DocMode, doc: Option<lumio_domain::doc::Doc>) {
-        if let Some(nav) = self.nav() {
+        let Some(nav) = self.nav() else { return };
+        let Some(id) = doc.as_ref().and_then(lumio_domain::docid::id_json) else {
             nav.open_document(Some(session), db, coll, mode, doc);
-        }
+            return;
+        };
+        let ns = (session.to_string(), db.to_string(), coll.to_string());
+        let read = super::collection_edit::fetch_doc(self.b.core.clone(), ns.clone(), id);
+        self.b.run(read, move |ui, res| open_fetched(ui, &nav, &ns, mode, res));
     }
 
     /// Shows the database page of `db` on `tab` ("collections" | "indexcheck" | "diagram").
@@ -326,5 +335,15 @@ impl Docs {
             }
             _ => {}
         }
+    }
+}
+
+/// The re-read document of [`Docs::request_document`] arrived; without it nothing opens.
+fn open_fetched(ui: &AppWindow, nav: &Arc<super::nav_ctl::Nav>, ns: &(String, String, String), mode: super::nav::DocMode, res: Result<lumio_domain::doc::Doc, crate::Msg>) {
+    match res {
+        Ok(full) => {
+            nav.open_document(Some(&ns.0), &ns.1, &ns.2, mode, Some(full));
+        }
+        Err(m) => super::toasts::push(ui, crate::ToastLevel::Error, m),
     }
 }

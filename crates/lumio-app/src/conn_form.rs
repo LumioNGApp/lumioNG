@@ -11,7 +11,7 @@ use lumio_core::ssh_tunnel::SshTunnelConfig;
 use lumio_domain::connect_plan::{plan_connect, profile_from_saved, PlanError, SavedProfile};
 use lumio_domain::connections::{aws_credential_problem, local_port_or_null, validate_profile, validate_proxy, validate_ssh, SshAuthMethod, SshFormFields};
 use lumio_domain::connuri::{
-    build_profile_uri, changed_field_count, normalize_for_tunnel, parse_uri, suggest_label_from_host, AuthMethod, ConnectionProfile, OidcEnvironment, OidcMode,
+    build_profile_uri, changed_field_count, normalize_for_tunnel, options_hold_secret, parse_uri, public_uri, suggest_label_from_host, AuthMethod, ConnectionProfile, OidcEnvironment, OidcMode,
     ProxyType, Scheme, UriSecrets,
 };
 use lumio_domain::secret::{deobfuscate, obfuscate};
@@ -208,6 +208,9 @@ fn aws_error(f: &ConnForm) -> Result<(), PlanError> {
 pub fn validate_save(f: &ConnForm, without_password: bool) -> Result<(), PlanError> {
     let p = profile(f);
     validate_profile(&f.label, &p).map_err(PlanError::Invalid)?;
+    if options_hold_secret(&f.extra_options) {
+        return Err(PlanError::SecretInOptions);
+    }
     if !without_password {
         aws_error(f)?;
     }
@@ -232,8 +235,12 @@ pub fn current_uri(f: &ConnForm) -> String {
 
 /// URI of what the form shows; secrets only when asked for ("Copy URI" / "Copy URI with password").
 pub fn form_uri(f: &ConnForm, include_password: bool) -> String {
-    let secrets = if include_password { uri_secrets(f) } else { UriSecrets::default() };
-    build_profile_uri(&normalize_for_tunnel(&profile(f), tunneled(f)), if include_password { &f.password } else { "" }, "", &secrets)
+    let p = normalize_for_tunnel(&profile(f), tunneled(f));
+    if include_password {
+        build_profile_uri(&p, &f.password, "", &uri_secrets(f))
+    } else {
+        public_uri(&p)
+    }
 }
 
 pub fn ssh_config(f: &ConnForm) -> Option<SshTunnelConfig> {
@@ -284,7 +291,7 @@ pub fn connect_request(f: &ConnForm, editing_id: Option<u32>) -> Result<ConnectR
     let label = f.label.trim();
     Ok(ConnectRequest {
         conn_id: editing_id,
-        label: if label.is_empty() { uri.clone() } else { label.to_string() },
+        label: if label.is_empty() { lumio_domain::connect_plan::uri_label(&uri) } else { label.to_string() },
         read_only: f.read_only,
         ssh: ssh_config(f),
         environment: f.environment.to_string(),
@@ -293,6 +300,16 @@ pub fn connect_request(f: &ConnForm, editing_id: Option<u32>) -> Result<ConnectR
         proxy: http_proxy(f),
         uri,
     })
+}
+
+/// The server a request reaches: its hosts, SSH server and proxy, without credentials or options.
+pub fn target(r: &ConnectRequest) -> Target {
+    let (scheme, rest) = r.uri.split_once("://").unwrap_or(("", &r.uri));
+    let hosts = rest.split(['/', '?']).next().unwrap_or_default().rsplit('@').next().unwrap_or_default();
+    let socks: Vec<&str> = rest.split(['?', '&']).filter(|p| ["proxyhost=", "proxyport="].iter().any(|k| p.to_ascii_lowercase().starts_with(k))).collect();
+    let ssh = r.ssh.as_ref().filter(|s| s.enabled).map(|s| (s.host.clone(), s.port));
+    let proxy = r.proxy.as_ref().map(|p| (p.host.clone(), p.port));
+    (format!("{scheme}://{hosts} {}", socks.join(" ")).to_lowercase(), ssh, proxy)
 }
 
 /// Connect arguments for a saved connection without loading it into a form (legacy
@@ -457,6 +474,9 @@ pub fn validation_key(text: &str) -> Option<&'static str> {
     })
 }
 
+/// The server behind a request: address, SSH host, proxy.
+pub type Target = (String, Option<(String, u16)>, Option<(String, u16)>);
+
 /// The window message for a form / plan error.
 pub fn plan_error_msg(e: &PlanError) -> Msg {
     use lumio_domain::connections::AwsCredentialProblem as A;
@@ -467,6 +487,7 @@ pub fn plan_error_msg(e: &PlanError) -> Msg {
         },
         PlanError::Aws(A::NeedsKeyId) => msg("conn_aws_needs_key_id", &[]),
         PlanError::Aws(A::NeedsSecret) => msg("conn_aws_needs_secret", &[]),
+        PlanError::SecretInOptions => msg("conn_secret_in_options", &[]),
         PlanError::UnreadableSecret(field) => msg("conn_secret_unreadable", &[field]),
     }
 }
@@ -645,5 +666,10 @@ mod tests {
         f.password = "pw".into();
         assert!(!form_uri(&f, false).contains("pw"));
         assert!(form_uri(&f, true).contains("pw"));
+        f.extra_options = "appName=x&proxypassword=hidden".into();
+        assert!(form_uri(&f, false).contains("appName=x") && !form_uri(&f, false).contains("hidden"));
+        f.label = "l".into();
+        f.host = "h".into();
+        assert_eq!(validate_save(&f, false), Err(PlanError::SecretInOptions));
     }
 }

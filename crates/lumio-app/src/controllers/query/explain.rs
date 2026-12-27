@@ -1,6 +1,8 @@
 //! Explain plan → what `ExplainPane` shows (port of the view half of `ExplainPane.svelte`).
 
 use lumio_domain::explain_plan::{efficiency, explain_advice, explain_flow, ExplainAdvice, ExplainSummary, ExplainVerdict};
+use lumio_domain::pipeline_stages::StageEntry;
+use lumio_domain::stage_forms::movable_match;
 
 use crate::msg::msg;
 use crate::{FlowRow, Msg};
@@ -70,23 +72,24 @@ pub fn flow(s: &ExplainSummary) -> Vec<FlowRow> {
         .collect()
 }
 
-/// Advice lines and whether "Move $match first" is offered. "Create an index" is only said when
-/// there is no suggested index to show (as 0.6.0).
-pub fn advice(s: &ExplainSummary, pipeline: Option<&[String]>, has_suggestion: bool) -> (Vec<Msg>, bool) {
-    let mut out = Vec::new();
-    let mut can_move = false;
-    for a in explain_advice(s, pipeline) {
-        match a {
-            ExplainAdvice::MoveMatchFirst => {
-                can_move = true;
-                out.push(msg("explain_advice_move_match_first", &[]));
-            }
-            ExplainAdvice::InMemorySort => out.push(msg("explain_advice_in_memory_sort", &[])),
-            ExplainAdvice::CreateIndex if !has_suggestion => out.push(msg("explain_advice_create_index", &[])),
-            ExplainAdvice::CreateIndex => {}
-        }
-    }
-    (out, can_move)
+/// Whether the explained pipeline (JSON text) has a `$match` that gives the same result earlier.
+pub fn match_can_move(pipeline: &str) -> bool {
+    let stages: Vec<serde_json::Map<String, serde_json::Value>> = serde_json::from_str(pipeline).unwrap_or_default();
+    let entries: Vec<StageEntry> =
+        stages.into_iter().filter_map(|s| s.into_iter().next()).map(|(name, body)| StageEntry { id: String::new(), name, body, enabled: true }).collect();
+    movable_match(&entries).is_some()
+}
+
+/// Advice lines. "Create an index" is only said when there is no suggested index to show (as 0.6.0).
+pub fn advice(s: &ExplainSummary, match_can_move: bool, has_suggestion: bool) -> Vec<Msg> {
+    explain_advice(s, match_can_move)
+        .into_iter()
+        .filter_map(|a| match a {
+            ExplainAdvice::MoveMatchFirst => Some(msg("explain_advice_move_match_first", &[])),
+            ExplainAdvice::InMemorySort => Some(msg("explain_advice_in_memory_sort", &[])),
+            ExplainAdvice::CreateIndex => (!has_suggestion).then(|| msg("explain_advice_create_index", &[])),
+        })
+        .collect()
 }
 
 /// "N% fewer documents examined" after creating the suggested index.
@@ -119,10 +122,9 @@ mod tests {
         let f = flow(&s);
         assert_eq!(f.len(), 1);
         assert_eq!((f[0].name.as_str(), f[0].docs.as_str()), ("COLLSCAN", "1,000"));
-        let (lines, can_move) = advice(&s, None, false);
+        let lines = advice(&s, false, false);
         assert!(lines.iter().any(|m| m.key == "explain_advice_create_index"));
-        assert!(!can_move);
-        let (lines, _) = advice(&s, None, true);
+        let lines = advice(&s, false, true);
         assert!(!lines.iter().any(|m| m.key == "explain_advice_create_index"), "the suggestion replaces the generic advice");
         assert_eq!(improvement(&collscan(1000), &collscan(10)), Some(99));
         assert_eq!((fmt(Some(1234567.0)), fmt(Some(12.0)), fmt(None)), ("1,234,567".into(), "12".into(), "—".into()));

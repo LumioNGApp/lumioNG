@@ -255,5 +255,61 @@
   "app_show_all_progress_unknown": {
     "en": "Loading all documents… {done} read",
     "vi": "Đang tải tất cả document… đã đọc {done}"
+  },
+  "document_changed_elsewhere": {
+    "en": "This document was changed on the server after you opened it, so nothing was saved. Reopen it to see the current version, or save again to replace it with yours.",
+    "vi": "Document này đã thay đổi trên server sau khi bạn mở, nên chưa lưu gì. Mở lại để xem bản hiện tại, hoặc lưu lần nữa để thay bằng bản của bạn."
+  },
+  "index_ttl_invalid": {
+    "en": "Expire after needs a whole number of seconds from 0 to 2147483647. 0 deletes each document as soon as its date passes.",
+    "vi": "Thời gian hết hạn phải là số giây nguyên từ 0 đến 2147483647. Giá trị 0 sẽ xóa mỗi document ngay khi qua ngày của nó."
+  },
+  "validator_constraint_locked": {
+    "en": "This collection uses the \"constraint\" validation level. MongoDB does not allow changing its validator at that level, so it is read-only here.",
+    "vi": "Collection này dùng mức kiểm tra \"constraint\". MongoDB không cho đổi validator ở mức này nên ở đây chỉ xem được."
+  },
+  "builder_not_applied": {
+    "en": "Not in the script yet: fill in every row, each with its own name.",
+    "vi": "Chưa đưa vào script: hãy điền đủ các dòng, mỗi dòng một tên riêng."
+  },
+  "document_unsaved_close": {
+    "en": "This document has changes that were not saved. They will be lost.",
+    "vi": "Document này có thay đổi chưa lưu. Các thay đổi đó sẽ mất."
+  },
+  "session_other_server": {
+    "en": "\"{label}\" is still connected to its previous server. Disconnect it, then open it again to use the new address.",
+    "vi": "\"{label}\" vẫn đang kết nối tới server cũ. Hãy ngắt kết nối rồi mở lại để dùng địa chỉ mới."
+  },
+  "unsaved_quit_warning": {
+    "en": "Unsaved documents or validators that will be lost: {count}.",
+    "vi": "Số document hoặc validator chưa lưu sẽ bị mất: {count}."
+  },
+  "sql_import_unreadable": {
+    "en": "Cannot be read and will be skipped: {count}",
+    "vi": "Không đọc được và sẽ bị bỏ qua: {count}"
+  },
+  "builder_fill_in": {
+    "en": "Fill in the empty names to run and preview from here.",
+    "vi": "Điền các tên còn trống để chạy và xem trước từ đây."
+  },
+  "conn_delete_message": {
+    "en": "Delete saved connection \"{label}\"? Its stored passwords and encryption settings go too: a master key kept only here is lost for good. No data on the server is removed.",
+    "vi": "Xóa kết nối đã lưu \"{label}\"? Mật khẩu và thiết lập mã hóa đã lưu cũng bị xóa: khóa chính chỉ lưu ở đây sẽ mất hẳn. Dữ liệu trên máy chủ không bị xóa."
+  },
+  "conn_secret_in_options": {
+    "en": "The extra options are stored as plain text. Enter passwords and tokens in their own fields.",
+    "vi": "Tùy chọn bổ sung được lưu dạng chữ thường. Hãy nhập mật khẩu và token vào đúng ô của chúng."
+  },
+  "edit_changed_meanwhile": {
+    "en": "Nothing was written: this value changed on the server, or the document is gone. Reload to see it.",
+    "vi": "Chưa ghi gì: giá trị này đã thay đổi trên máy chủ, hoặc document không còn. Hãy tải lại để xem."
+  },
+  "pending_changed": {
+    "en": "Not written because the stored value changed meanwhile: {count}. They stay staged; check them and commit again.",
+    "vi": "Chưa ghi vì giá trị đã lưu vừa bị thay đổi: {count}. Các sửa đổi vẫn được giữ; hãy kiểm tra rồi lưu lại."
+  },
+  "delete_no_copy": {
+    "en": "No copy could be kept for undo, so nothing was deleted yet. Confirm again to delete for good.",
+    "vi": "Không lưu được bản sao để hoàn tác nên chưa xóa gì. Xác nhận lần nữa để xóa hẳn."
   }
 }

@@ -79,7 +79,7 @@ component BarBtn inherits Rectangle {
 }
 
 // 0.6.0 StagePicker: one select grouped by what each stage is for (`<optgroup>` headings),
-// options "name — detail". `index` points into QueryUi.stage-options.
+// options "name — detail". `index` points into QueryUi.stage-options; -1 shows the label (a menu).
 component StageSelect inherits Rectangle {
     in property <int> index;
     in property <string> label: @tr("pipeline_tree_stage_picker_label" => "Stage type");
@@ -99,7 +99,7 @@ component StageSelect inherits Rectangle {
     Text {
         x: 0.5 * Theme.rem;
         width: parent.width - 2 * Theme.rem;
-        text: root.cur.name == "" ? "" : root.cur.name + " — " + root.cur.detail;
+        text: root.cur.name == "" ? root.label : root.cur.name + " — " + root.cur.detail;
         color: Theme.fg;
         overflow: elide;
         vertical-alignment: center;
@@ -169,13 +169,39 @@ component StageSelect inherits Rectangle {
     }
 }
 
+// Inputs that follow `value` after the user typed in them too (rows are updated in place, so typing
+// keeps the focus; a plain `text` binding ends with the first key).
+component ValueEdit inherits LineEdit {
+    in property <string> value;
+    init => { self.text = self.value; }
+    changed value => { if self.text != self.value { self.text = self.value; } }
+}
+
+component ValueSuggest inherits SuggestInput {
+    in property <string> value;
+    init => { self.text = self.value; }
+    changed value => { if self.text != self.value { self.text = self.value; } }
+}
+
+component ValueCombo inherits ComboBox {
+    in property <int> index;
+    init => { self.current-index = self.index; }
+    changed index => { self.current-index = self.index; }
+}
+
+component ValueCheck inherits CheckBox {
+    in property <bool> value;
+    init => { self.checked = self.value; }
+    changed value => { self.checked = self.value; }
+}
+
 component FormLabel inherits Text {
     color: Theme.muted;
     vertical-alignment: center;
 }
 
 // FieldPicker: a field-path input suggesting the fields that enter the selected card.
-component FieldPicker inherits SuggestInput {
+component FieldPicker inherits ValueSuggest {
     suggestions: QueryUi.stage-fields;
     placeholder-text: "field";
     font-size: Theme.font-size * 0.95;
@@ -188,22 +214,26 @@ component MatchForm inherits VerticalLayout {
         spacing: 0.25 * Theme.rem;
         FieldPicker {
             width: 9 * Theme.rem;
-            text: chip.field;
+            value: chip.field;
             label: @tr("chips_field" => "Field");
             edited(t) => { QueryUi.match-chip-edited(i, t, chip.op, chip.value); }
         }
         ComboBox {
             width: 7 * Theme.rem;
             model: QueryUi.chip-ops;
+            property <string> op: chip.op;
             current-value: chip.op;
+            changed op => { self.current-value = self.op; }
             selected(v) => { QueryUi.match-chip-edited(i, chip.field, v, chip.value); }
         }
-        LineEdit {
+        if chip.op != "exists" && chip.op != "notExists": ValueEdit {
             horizontal-stretch: 1;
-            text: chip.value;
+            value: chip.value;
+            placeholder-text: chip.op == "in" ? "a, b, \"c, d\"" : "";
             accessible-label: @tr("chips_value" => "Value");
             edited(t) => { QueryUi.match-chip-edited(i, chip.field, chip.op, t); }
         }
+        if chip.op == "exists" || chip.op == "notExists": Rectangle { horizontal-stretch: 1; }
         CardButton { icon: Icons.close; label: @tr("builder_remove" => "Remove"); clicked => { QueryUi.match-chip-remove(i); } }
     }
     HorizontalLayout {
@@ -221,9 +251,9 @@ component StructForm inherits VerticalLayout {
     if root.kind == "group": HorizontalLayout {
         spacing: 0.5 * Theme.rem;
         FormLabel { text: @tr("builder_group_by" => "Group by"); }
-        CheckBox {
+        ValueCheck {
             text: @tr("builder_group_all" => "All documents");
-            checked: QueryUi.form-check;
+            value: QueryUi.form-check;
             toggled => { QueryUi.form-edit(0, "check", self.checked ? "true" : "false"); }
         }
         Rectangle { horizontal-stretch: 1; }
@@ -235,7 +265,7 @@ component StructForm inherits VerticalLayout {
         spacing: 0.25 * Theme.rem;
         FieldPicker {
             horizontal-stretch: 1;
-            text: r.a;
+            value: r.a;
             label: @tr("builder_group_by" => "Group by") + " " + (i + 1);
             edited(t) => { QueryUi.form-edit(i, "a", t); }
         }
@@ -252,27 +282,27 @@ component StructForm inherits VerticalLayout {
         height: r.kind == "acc" ? self.preferred-height : 0;
         padding-left: Theme.rem;
         spacing: 0.25 * Theme.rem;
-        ComboBox {
+        ValueCombo {
             width: 8 * Theme.rem;
             model: [
                 @tr("builder_op_count" => "count"), @tr("builder_op_sum" => "sum"), @tr("builder_op_avg" => "average"),
                 @tr("builder_op_min" => "min"), @tr("builder_op_max" => "max"), @tr("builder_op_first" => "first"),
                 @tr("builder_op_last" => "last"), @tr("builder_op_push" => "list"), @tr("builder_op_addToSet" => "distinct list"),
             ];
-            current-index: r.idx;
+            index: r.idx;
             selected => { QueryUi.form-edit(i, "idx", self.current-index); }
         }
         if r.idx != 0: FieldPicker {
             horizontal-stretch: 1;
-            text: r.a;
+            value: r.a;
             label: @tr("builder_group_calcs" => "Calculate") + " " + (i + 1);
             edited(t) => { QueryUi.form-edit(i, "a", t); }
         }
         if r.idx == 0: Rectangle { horizontal-stretch: 1; }
         FormLabel { text: @tr("builder_as" => "as"); }
-        LineEdit {
+        ValueEdit {
             width: 7 * Theme.rem;
-            text: r.c;
+            value: r.c;
             accessible-label: @tr("builder_as" => "as") + " " + (i + 1);
             edited(t) => { QueryUi.form-edit(i, "c", t); }
         }
@@ -291,14 +321,14 @@ component StructForm inherits VerticalLayout {
         spacing: 0.25 * Theme.rem;
         FieldPicker {
             horizontal-stretch: 1;
-            text: r.a;
+            value: r.a;
             label: "sort " + (i + 1);
             edited(t) => { QueryUi.form-edit(i, "a", t); }
         }
-        ComboBox {
+        ValueCombo {
             width: 9 * Theme.rem;
             model: [@tr("builder_asc" => "↑ ascending"), @tr("builder_desc" => "↓ descending")];
-            current-index: r.idx;
+            index: r.idx;
             selected => { QueryUi.form-edit(i, "idx", self.current-index); }
         }
         if r.removable: CardButton { icon: Icons.close; label: @tr("builder_remove" => "Remove"); clicked => { QueryUi.form-remove(i); } }
@@ -318,27 +348,27 @@ component StructForm inherits VerticalLayout {
         property <int> mode: self.keep-drop ? r.idx : r.idx + 2;
         FieldPicker {
             width: 9 * Theme.rem;
-            text: r.a;
+            value: r.a;
             label: "field " + (i + 1);
             edited(t) => { QueryUi.form-edit(i, "a", t); }
         }
-        ComboBox {
+        ValueCombo {
             width: 8 * Theme.rem;
             model: prow.keep-drop
                 ? [@tr("builder_mode_include" => "keep"), @tr("builder_mode_exclude" => "drop"), @tr("builder_mode_rename" => "rename from"), @tr("builder_mode_expr" => "compute")]
                 : [@tr("builder_mode_rename" => "rename from"), @tr("builder_mode_expr" => "compute")];
-            current-index: r.idx;
+            index: r.idx;
             selected => { QueryUi.form-edit(i, "idx", self.current-index); }
         }
         if prow.mode == 2: FieldPicker {
             horizontal-stretch: 1;
-            text: r.c;
+            value: r.c;
             label: @tr("builder_mode_rename" => "rename from") + " " + (i + 1);
             edited(t) => { QueryUi.form-edit(i, "c", t); }
         }
-        if prow.mode == 3: LineEdit {
+        if prow.mode == 3: ValueEdit {
             horizontal-stretch: 1;
-            text: r.c;
+            value: r.c;
             placeholder-text: "{ \"$add\": [\"$a\", 1] }";
             accessible-label: @tr("builder_mode_expr" => "compute") + " " + (i + 1);
             edited(t) => { QueryUi.form-edit(i, "c", t); }
@@ -363,18 +393,18 @@ component StructForm inherits VerticalLayout {
             : r.a == "as" ? @tr("builder_lookup_as" => "Save as")
             : @tr("builder_unwind_path" => "Array field");
         FormLabel { text: kvrow.label; width: 11 * Theme.rem; }
-        SuggestInput {
+        ValueSuggest {
             horizontal-stretch: 1;
-            text: r.b;
+            value: r.b;
             label: kvrow.label;
             font-size: Theme.font-size * 0.95;
             suggestions: r.a == "from" ? QueryUi.builder-collections : r.a == "localField" || r.a == "path" ? QueryUi.stage-fields : [];
             edited(t) => { QueryUi.form-edit(i, "c", t); }
         }
     }
-    if root.kind == "unwind": CheckBox {
+    if root.kind == "unwind": ValueCheck {
         text: @tr("builder_unwind_keep" => "Keep documents with an empty or missing array");
-        checked: QueryUi.form-check;
+        value: QueryUi.form-check;
         toggled => { QueryUi.form-edit(0, "check", self.checked ? "true" : "false"); }
     }
 
@@ -386,7 +416,7 @@ component StructForm inherits VerticalLayout {
         spacing: 0.25 * Theme.rem;
         FieldPicker {
             horizontal-stretch: 1;
-            text: r.a;
+            value: r.a;
             label: @tr("builder_unset_fields" => "Remove fields") + " " + (i + 1);
             edited(t) => { QueryUi.form-edit(i, "a", t); }
         }
@@ -433,9 +463,9 @@ component TemplateQuestions inherits Rectangle {
                 : q.key == "foreignField" ? @tr("builder_lookup_foreign" => "Field in the other collection")
                 : @tr("builder_lookup_as" => "Save as");
             FormLabel { text: qrow.label; width: 11 * Theme.rem; }
-            SuggestInput {
+            ValueSuggest {
                 horizontal-stretch: 1;
-                text: q.value;
+                value: q.value;
                 label: qrow.label;
                 input-type: q.kind == "number" ? number : text;
                 suggestions: q.kind == "field" ? QueryUi.stage-fields : q.kind == "coll" ? QueryUi.builder-collections : [];
@@ -540,14 +570,14 @@ component StageCard inherits Rectangle {
             }
         }
         // `.body`: only the selected card shows its form or JSON (0.6.0).
-        if root.selected && root.stage.show-form && root.stage.form == "number": LineEdit {
-            text: root.stage.form-text;
+        if root.selected && root.stage.show-form && root.stage.form == "number": ValueEdit {
+            value: root.stage.form-text;
             input-type: number;
             accessible-label: root.stage.name;
             edited(t) => { QueryUi.stage-form-edited(root.index, t); }
         }
-        if root.selected && root.stage.show-form && root.stage.form == "text": SuggestInput {
-            text: root.stage.form-text;
+        if root.selected && root.stage.show-form && root.stage.form == "text": ValueSuggest {
+            value: root.stage.form-text;
             label: root.stage.name;
             suggestions: root.stage.name != "$count" && root.selected ? QueryUi.stage-fields : [];
             edited(t) => { QueryUi.stage-form-edited(root.index, t); }
@@ -561,22 +591,26 @@ component StageCard inherits Rectangle {
         }
         if root.selected && !root.stage.show-form: TextEdit {
             height: max(4 * Theme.rem, min(12 * Theme.rem, self.preferred-height));
-            text: root.stage.body;
+            property <string> value: root.stage.body;
+            init => { self.text = self.value; }
+            changed value => { if self.text != self.value { self.text = self.value; } }
             font-size: Theme.font-size * 0.95;
             accessible-label: root.stage.name;
             edited(t) => { QueryUi.stage-body-edited(root.index, t); }
         }
-        if root.selected && root.stage.invalid: Text { text: @tr("builder_invalid_json" => "Not valid JSON yet"); color: Theme.error; }
+        if root.stage.hint.key != "": Text { text: Messages.text(root.stage.hint); color: Theme.warn-fg; font-size: Theme.font-size * 12 / 13; wrap: word-wrap; }
     }
 }
 
 export component BuilderPanel inherits Rectangle {
-    // The add picker's row in QueryUi.stage-options (1 = $match).
-    property <int> add-pick: 1;
+    // Where the Templates menu opens (under its button).
+    property <length> tpl-x;
+    property <length> tpl-y;
     background: Theme.bg;
     VerticalLayout {
-        // `.bar`: Collection **name**, the grouped picker, + Add, Templates ▾, Explain, Copy pipeline.
-        HorizontalLayout {
+        // `.bar`: Collection **name**, + Add stage ▾, Templates ▾, Explain, Copy pipeline. Hidden with
+        // the cards while the script cannot be shown: nothing here may then rewrite it.
+        if !QueryUi.builder-parse-error: HorizontalLayout {
             padding-top: 0.5 * Theme.rem;
             padding-left: 0.625 * Theme.rem;
             padding-right: 0.625 * Theme.rem;
@@ -588,18 +622,18 @@ export component BuilderPanel inherits Rectangle {
             }
             Rectangle { horizontal-stretch: 1; }
             StageSelect {
-                index: root.add-pick;
+                index: -1;
                 label: QueryUi.selected-stage < 0 ? @tr("builder_add_stage" => "+ Add stage") : @tr("builder_add_after" => "+ Add after stage {0}", QueryUi.selected-stage + 1);
-                picked(_v, i) => { root.add-pick = i; }
+                picked(v, _i) => { QueryUi.stage-add(v); }
             }
             BarBtn {
-                text: QueryUi.selected-stage < 0 ? @tr("builder_add_stage" => "+ Add stage") : @tr("builder_add_after" => "+ Add after stage {0}", QueryUi.selected-stage + 1);
-                clicked => { QueryUi.stage-add(QueryUi.stage-options[root.add-pick].name); }
-            }
-            tpl-btn := BarBtn {
                 text: @tr("builder_templates" => "Templates");
                 caret: true;
-                clicked => { tpl-popup.show(); }
+                clicked => {
+                    root.tpl-x = self.absolute-position.x - root.absolute-position.x;
+                    root.tpl-y = self.absolute-position.y - root.absolute-position.y + self.height + 2px;
+                    tpl-popup.show();
+                }
             }
             BarBtn { text: @tr("builder_explain" => "Explain"); clicked => { QueryUi.explain(); } }
             BarBtn {
@@ -608,7 +642,7 @@ export component BuilderPanel inherits Rectangle {
                 clicked => { QueryUi.copy-pipeline(); }
             }
         }
-        if QueryUi.tpl-picked >= 0: HorizontalLayout {
+        if QueryUi.tpl-picked >= 0 && !QueryUi.builder-parse-error: HorizontalLayout {
             padding-left: 0.5 * Theme.rem;
             padding-right: 0.5 * Theme.rem;
             TemplateQuestions { }
@@ -683,8 +717,8 @@ export component BuilderPanel inherits Rectangle {
     }
     // Templates ▾ (0.6.0 TemplatePicker list): picking one asks its questions (TemplateQuestions).
     tpl-popup := PopupWindow {
-        x: tpl-btn.absolute-position.x - root.absolute-position.x;
-        y: tpl-btn.absolute-position.y - root.absolute-position.y + tpl-btn.height + 2px;
+        x: root.tpl-x;
+        y: root.tpl-y;
         width: 14 * Theme.rem;
         close-policy: close-on-click-outside;
         Rectangle {

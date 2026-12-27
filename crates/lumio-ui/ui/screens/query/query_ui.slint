@@ -66,7 +66,8 @@ export struct StageRow {
     summary: string,
     // The stage body as JSON text (the card's editor).
     body: string,
-    invalid: bool,
+    // Why the edit on screen is not in the script yet, or what is still to fill in (empty = nothing).
+    hint: Msg,
     // "" = no form; "number" (limit / skip / sample), "text" (count / sortByCount / replaceRoot /
     // unset, comma list), "match" (filter chips).
     form: string,

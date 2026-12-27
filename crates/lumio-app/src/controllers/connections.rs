@@ -415,6 +415,10 @@ impl Connections {
                             }
                             st.selected = st.editing;
                         }
+                        let edited = lock(&me.st).editing;
+                        if let Some(c) = list.iter().find(|c| Some(c.id) == edited) {
+                            me.sessions.saved_changed(c);
+                        }
                         me.set_list(ui, list);
                         if without_password {
                             let mut f = g.get_form();

@@ -284,7 +284,7 @@ impl CollectionTabs {
             }));
             rows.push(menu_row(msg("chips_history_clear", &[]), "hist_clear", true));
         }
-        self.show_menu(MenuCtx { tab: id, view: View::Table, row: None, path: None, cell: None }, rows, x, y);
+        self.show_menu(MenuCtx { tab: id, view: View::Table, row: None, doc_id: None, path: None, cell: None }, rows, x, y);
     }
 
     /// Pin button of a history row: toggles the pin and reopens the menu.

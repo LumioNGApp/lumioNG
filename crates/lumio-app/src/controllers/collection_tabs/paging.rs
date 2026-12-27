@@ -2,7 +2,6 @@
 
 use std::sync::Arc;
 
-use lumio_core::bson_json::RawDoc;
 use lumio_domain::paging::{clamp_page, skip_for, SHOW_ALL_WARN_THRESHOLD};
 use slint::ComponentHandle;
 
@@ -63,9 +62,13 @@ impl CollectionTabs {
             t.all_pending = show_all;
             t.progress = 0;
             t.load_error = None;
-            (page_request(t, timeout), t.generation)
+            t.load_projected = !t.saved.hidden.is_empty();
+            if with_count {
+                t.count_generation += 1;
+            }
+            (page_request(t, timeout), t.generation, t.count_generation)
         };
-        let (req, generation) = job;
+        let (req, generation, count_generation) = job;
         self.b.with_ui(|ui| self.push(ui));
         let core = self.b.core.clone();
         let me = self.clone();
@@ -76,20 +79,20 @@ impl CollectionTabs {
                 let _ = ui.upgrade_in_event_loop(move |ui| me.load_progress(&ui, id, generation, n));
             })
         };
+        if with_count {
+            let (core, r, me) = (core.clone(), req.clone(), self.clone());
+            let task = self.b.run_abortable(cq::count(core, r.session, r.db, r.coll, r.filter, r.timeout_ms), move |ui, n| me.apply_count(ui, id, count_generation, n));
+            if let Some(old) = lock(&self.st).tab(id).and_then(|t| t.count_task.replace(task)) {
+                old.abort();
+            }
+        }
         let task = self.b.run_abortable(
             async move {
                 let started = std::time::Instant::now();
-                let count = async {
-                    if with_count {
-                        Some(cq::count(core.clone(), req.session.clone(), req.db.clone(), req.coll.clone(), req.filter.clone(), req.timeout_ms).await)
-                    } else {
-                        None
-                    }
-                };
-                let (count, page) = tokio::join!(count, cq::fetch_page(core.clone(), req.clone(), progress));
-                (count, page, started.elapsed().as_millis() as u64)
+                let page = cq::fetch_page(core, req, progress).await;
+                (page, started.elapsed().as_millis() as u64)
             },
-            move |ui, (count, page, ms)| me.apply(ui, id, generation, count, page, ms),
+            move |ui, (page, ms)| me.apply(ui, id, generation, page, ms),
         );
         // A superseded load's result would be dropped by the generation guard: stop it now.
         let mut st = lock(&self.st);
@@ -134,7 +137,47 @@ impl CollectionTabs {
         self.b.with_ui(|ui| self.push(ui));
     }
 
-    pub(crate) fn apply(self: &Arc<Self>, ui: &AppWindow, id: u64, generation: u64, count: Option<Result<usize, String>>, page: Result<cq::PageResult, String>, ms: u64) {
+    /// The count of the applied filter arrived. A page past its end moves back to the last one.
+    pub(crate) fn apply_count(self: &Arc<Self>, ui: &AppWindow, id: u64, generation: u64, count: Result<usize, String>) {
+        let (moved, error) = {
+            let mut st = lock(&self.st);
+            let Some(t) = st.tab(id).filter(|t| t.count_generation == generation) else { return };
+            t.count_task = None;
+            match count {
+                Ok(n) => {
+                    // With every match on screen the rows themselves are the count.
+                    if !t.all_shown || t.loading {
+                        t.total = n;
+                    }
+                    let page = clamp_page(t.page as f64, t.page_count());
+                    (!t.all_shown && !t.all_pending && std::mem::replace(&mut t.page, page) != page, None)
+                }
+                Err(e) => {
+                    t.load_error = Some(e.clone());
+                    (false, Some(e))
+                }
+            }
+        };
+        if moved {
+            return self.load(id, false);
+        }
+        self.push(ui);
+        if let Some(e) = error {
+            ui.set_status(msg("app_query_failed", &[&e]));
+        }
+    }
+
+    /// Count, then page, of the latest load.
+    #[cfg(test)]
+    pub(crate) fn apply_both(self: &Arc<Self>, ui: &AppWindow, id: u64, generation: u64, count: Option<Result<usize, String>>, page: Result<cq::PageResult, String>, ms: u64) {
+        if let Some(n) = count {
+            let count_generation = lock(&self.st).tab(id).map_or(0, |t| t.count_generation);
+            self.apply_count(ui, id, count_generation, n);
+        }
+        self.apply(ui, id, generation, page, ms);
+    }
+
+    pub(crate) fn apply(self: &Arc<Self>, ui: &AppWindow, id: u64, generation: u64, page: Result<cq::PageResult, String>, ms: u64) {
         let (error, docs, depth, offset) = {
             let mut st = lock(&self.st);
             let depth = st.depth;
@@ -146,33 +189,29 @@ impl CollectionTabs {
             t.load_started = None;
             let show_all = std::mem::take(&mut t.all_pending);
             t.progress = 0;
-            let mut error = None;
-            match count {
-                Some(Ok(n)) => {
-                    t.total = n;
-                    t.page = clamp_page(t.page as f64, t.page_count());
-                }
-                Some(Err(e)) => error = Some(e),
-                None => {}
-            }
-            let mut docs: Option<Vec<RawDoc>> = None;
+            let offset = if t.all_shown || show_all { 0 } else { skip_for(t.page, t.page_size) };
             match page {
                 Ok(p) => {
                     t.last_ms = Some(ms);
                     t.last_skip = p.used_skip;
                     t.loaded = p.loaded;
                     t.all_shown |= show_all;
-                    if t.all_shown {
-                        t.total = t.total.max(p.docs.len());
-                    }
+                    t.total = if t.all_shown {
+                        p.docs.len()
+                    } else if p.docs.is_empty() {
+                        t.total
+                    } else {
+                        t.total.max(offset + p.docs.len()) // the count may still be running
+                    };
                     t.loaded_once = true;
-                    docs = Some(p.docs);
+                    t.rows_projected = t.load_projected;
+                    (None, Some(p.docs), depth, offset)
                 }
-                Err(e) => error = Some(e),
+                Err(e) => {
+                    t.load_error = Some(e.clone());
+                    (Some(e), None, depth, offset)
+                }
             }
-            let offset = if t.all_shown { 0 } else { skip_for(t.page, t.page_size) };
-            t.load_error = error.clone();
-            (error, docs, depth, offset)
         };
         let arrived = docs.is_some();
         if let Some(docs) = docs {

@@ -3,7 +3,7 @@
 //! are saved by a single writer task (so two quick changes cannot reach the disk out of order). A
 //! write only signals the task, which copies the map once per burst of changes, off the UI thread.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -13,8 +13,18 @@ use tokio::sync::mpsc;
 
 type Map = HashMap<String, String>;
 
+/// The settings and what is not on disk yet.
+#[derive(Default)]
+struct Store {
+    map: Map,
+    /// Keys to save; the others are left as the file has them (another window may have changed them).
+    dirty: HashSet<String>,
+    /// The whole file is to be replaced.
+    replaced: bool,
+}
+
 pub struct Prefs {
-    map: Arc<Mutex<Map>>,
+    store: Arc<Mutex<Store>>,
     /// `prefs.json` could not be read: saving would replace it with a partial map, so never save.
     load_failed: bool,
     /// Bumped (under the map lock) on every change to save; `saved` is the last generation written
@@ -39,52 +49,64 @@ impl Prefs {
         let (tx, mut rx) = mpsc::unbounded_channel::<()>();
         let saved = Arc::new(AtomicU64::new(0));
         let changed = Arc::new(AtomicU64::new(0));
-        let map = Arc::new(Mutex::new(map));
+        let store = Arc::new(Mutex::new(Store { map, ..Default::default() }));
         {
-            let (core, saved, changed, map) = (core.clone(), saved.clone(), changed.clone(), map.clone());
+            let (core, saved, changed, store) = (core.clone(), saved.clone(), changed.clone(), store.clone());
             rt.spawn(async move {
                 while rx.recv().await.is_some() {
                     while rx.try_recv().is_ok() {} // one save covers every change so far
-                    let (generation, snapshot) = {
-                        let map = map.lock().unwrap_or_else(|e| e.into_inner());
-                        (changed.load(Ordering::SeqCst), map.clone())
+                    let (generation, mut snapshot, dirty, replaced) = {
+                        let mut st = store.lock().unwrap_or_else(|e| e.into_inner());
+                        (changed.load(Ordering::SeqCst), st.map.clone(), std::mem::take(&mut st.dirty), std::mem::take(&mut st.replaced))
                     };
+                    if !replaced {
+                        if let Ok(mut disk) = prefs_load(core.clone()).await {
+                            disk.extend(dirty.iter().filter_map(|k| snapshot.remove_entry(k)));
+                            snapshot = disk;
+                        }
+                    }
                     match prefs_save(core.clone(), snapshot).await {
                         Ok(()) => {
                             saved.fetch_max(generation, Ordering::SeqCst);
                         }
-                        Err(e) => eprintln!("prefs.json save failed: {e}"),
+                        Err(e) => {
+                            eprintln!("prefs.json save failed: {e}");
+                            let mut st = store.lock().unwrap_or_else(|e| e.into_inner());
+                            st.dirty.extend(dirty);
+                            st.replaced |= replaced;
+                        }
                     }
                 }
             });
         }
-        Arc::new(Prefs { map, load_failed, changed, saved, tx })
+        Arc::new(Prefs { store, load_failed, changed, saved, tx })
     }
 
-    fn lock(&self) -> std::sync::MutexGuard<'_, Map> {
-        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    fn lock(&self) -> std::sync::MutexGuard<'_, Store> {
+        self.store.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub fn get(&self, key: &str) -> Option<String> {
-        self.lock().get(key).cloned()
+        self.lock().map.get(key).cloned()
     }
 
     /// Names of the stored settings (the diagnostics bundle lists names only, never values).
     pub fn keys(&self) -> Vec<String> {
-        self.lock().keys().cloned().collect()
+        self.lock().map.keys().cloned().collect()
     }
 
     /// Stores `value` and schedules a save; an unchanged value does not rewrite the file.
     pub fn set(&self, key: &str, value: &str) {
         {
-            let mut map = self.lock();
-            if map.get(key).map(String::as_str) == Some(value) {
+            let mut st = self.lock();
+            if st.map.get(key).map(String::as_str) == Some(value) {
                 return;
             }
-            map.insert(key.to_owned(), value.to_owned());
+            st.map.insert(key.to_owned(), value.to_owned());
             if self.load_failed {
                 return;
             }
+            st.dirty.insert(key.to_owned());
             self.changed.fetch_add(1, Ordering::SeqCst);
         }
         let _ = self.tx.send(());
@@ -95,8 +117,9 @@ impl Prefs {
     /// at start-up.
     pub fn replace_all(&self, entries: Map) {
         {
-            let mut map = self.lock();
-            *map = entries;
+            let mut st = self.lock();
+            st.map = entries;
+            st.replaced = true;
             self.changed.fetch_add(1, Ordering::SeqCst);
         }
         let _ = self.tx.send(());
@@ -148,6 +171,21 @@ mod tests {
         assert_eq!(saved.get("theme").map(String::as_str), Some("mocha"));
         assert_eq!(saved.get("ui-size").map(String::as_str), Some("large"));
         assert_eq!(saved.get("grid-layout:x").map(String::as_str), Some("{}"));
+        let _ = std::fs::remove_dir_all(config.parent().unwrap());
+    }
+
+    #[test]
+    fn two_windows_keep_each_others_changes() {
+        let rt = tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap();
+        let (core, config) = temp_core("two-windows");
+        std::fs::write(config.join("prefs.json"), r#"{"theme":"latte"}"#).unwrap();
+        let (a, b) = (Prefs::load(&rt, &core), Prefs::load(&rt, &core));
+        a.set("theme", "mocha");
+        a.flush();
+        b.set("ui-size", "large");
+        b.flush();
+        let saved: Map = serde_json::from_str(&std::fs::read_to_string(config.join("prefs.json")).unwrap()).unwrap();
+        assert_eq!((saved["theme"].as_str(), saved["ui-size"].as_str()), ("mocha", "large"));
         let _ = std::fs::remove_dir_all(config.parent().unwrap());
     }
 

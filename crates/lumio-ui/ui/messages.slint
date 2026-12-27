@@ -99,11 +99,20 @@ export global Messages {
         if m.key == "builder_docs_one" {
             return @tr("builder_docs_one" => "{0} doc", m.arg);
         }
+        if m.key == "builder_fill_in" {
+            return @tr("builder_fill_in" => "Fill in the empty names to run and preview from here.");
+        }
+        if m.key == "builder_invalid_json" {
+            return @tr("builder_invalid_json" => "Not valid JSON yet");
+        }
+        if m.key == "builder_not_applied" {
+            return @tr("builder_not_applied" => "Not in the script yet: fill in every row, each with its own name.");
+        }
         if m.key == "builder_warn_lookup_unindexed" {
             return @tr("builder_warn_lookup_unindexed" => "The joined field has no index in the other collection — this can be slow.");
         }
         if m.key == "builder_warn_match_after_reshape" {
-            return @tr("builder_warn_match_after_reshape" => "$match after a reshaping stage can't use an index — move it earlier if you can.");
+            return @tr("builder_warn_match_after_reshape" => "$match after a reshaping stage may not be able to use an index — move it earlier if you can.");
         }
         if m.key == "builder_warn_sort_after_limit" {
             return @tr("builder_warn_sort_after_limit" => "$sort after $limit only orders the documents that survived the limit — sort first if you want the top ones.");
@@ -444,6 +453,9 @@ export global Messages {
         if m.key == "conn_aws_needs_secret" {
             return @tr("conn_aws_needs_secret" => "An AWS access key ID needs its secret access key. Fill the secret, or clear all three fields to use the environment credentials.");
         }
+        if m.key == "conn_secret_in_options" {
+            return @tr("conn_secret_in_options" => "The extra options are stored as plain text. Enter passwords and tokens in their own fields.");
+        }
         if m.key == "conn_secret_unreadable" {
             return @tr("conn_secret_unreadable" => "A saved secret of this connection cannot be read ({0}). Enter it again and save.", m.arg);
         }
@@ -633,15 +645,6 @@ export global Messages {
         if m.key == "csv_import_no_columns" {
             return @tr("csv_import_no_columns" => "No columns found in this file.");
         }
-        if m.key == "current_ops_kill" {
-            return @tr("current_ops_kill" => "Kill");
-        }
-        if m.key == "current_ops_kill_message" {
-            return @tr("current_ops_kill_message" => "This will terminate operation {0}. This cannot be undone.", m.arg);
-        }
-        if m.key == "current_ops_kill_title" {
-            return @tr("current_ops_kill_title" => "Kill operation?");
-        }
         if m.key == "db_collections_bulk_failed" {
             return @tr("db_collections_bulk_failed" => "Failed: {0}", m.arg);
         }
@@ -653,6 +656,9 @@ export global Messages {
         }
         if m.key == "dbidx_check" {
             return @tr("dbidx_check" => "Check indexes in this database");
+        }
+        if m.key == "delete_no_copy" {
+            return @tr("delete_no_copy" => "No copy could be kept for undo, so nothing was deleted yet. Confirm again to delete for good.");
         }
         if m.key == "density_comfortable" {
             return @tr("density_comfortable" => "Comfortable");
@@ -723,8 +729,17 @@ export global Messages {
         if m.key == "docs_document_saved" {
             return @tr("docs_document_saved" => "Document saved");
         }
+        if m.key == "document_changed_elsewhere" {
+            return @tr("document_changed_elsewhere" => "This document was changed on the server after you opened it, so nothing was saved. Reopen it to see the current version, or save again to replace it with yours.");
+        }
         if m.key == "document_form_no_id_error" {
             return @tr("document_form_no_id_error" => "Document has no _id to update.");
+        }
+        if m.key == "document_unsaved_close" {
+            return @tr("document_unsaved_close" => "This document has changes that were not saved. They will be lost.");
+        }
+        if m.key == "edit_changed_meanwhile" {
+            return @tr("edit_changed_meanwhile" => "Nothing was written: this value changed on the server, or the document is gone. Reload to see it.");
         }
         if m.key == "err_auth_failed" {
             return @tr("err_auth_failed" => "Authentication failed. Check the username, password and authentication database (authSource), then reconnect.");
@@ -832,7 +847,7 @@ export global Messages {
             return @tr("explain_advice_in_memory_sort" => "This sort runs in memory (limited to 100 MB) — an index matching the sort would avoid it.");
         }
         if m.key == "explain_advice_move_match_first" {
-            return @tr("explain_advice_move_match_first" => "A $match after a reshaping stage can't use an index — move it to the front.");
+            return @tr("explain_advice_move_match_first" => "A $match after a reshaping stage may not be able to use an index — move it to the front.");
         }
         if m.key == "explain_pane_improvement" {
             return @tr("explain_pane_improvement" => "{0}% fewer documents examined", m.arg);
@@ -941,6 +956,9 @@ export global Messages {
         }
         if m.key == "host_tab_current_ops" {
             return @tr("host_tab_current_ops" => "Current Operations");
+        }
+        if m.key == "index_ttl_invalid" {
+            return @tr("index_ttl_invalid" => "Expire after needs a whole number of seconds from 0 to 2147483647. 0 deletes each document as soon as its date passes.");
         }
         if m.key == "jobs_collections" {
             return @tr("jobs_collections" => "{0} collections", m.arg);
@@ -1152,11 +1170,23 @@ export global Messages {
         if m.key == "peek_quick_look" {
             return @tr("peek_quick_look" => "Quick look");
         }
+        if m.key == "peek_still_editing" {
+            return @tr("peek_still_editing" => "You're still editing this document — save or discard to act on the selection.");
+        }
+        if m.key == "pending_changed" {
+            return @tr("pending_changed" => "Not written because the stored value changed meanwhile: {0}. They stay staged; check them and commit again.", m.arg);
+        }
         if m.key == "pending_committed" {
             return @tr("pending_committed" => "Saved {0} changes", m.arg);
         }
         if m.key == "pending_committed_one" {
             return @tr("pending_committed_one" => "Saved 1 change");
+        }
+        if m.key == "pending_discard" {
+            return @tr("pending_discard" => "Discard");
+        }
+        if m.key == "pending_discard_title" {
+            return @tr("pending_discard_title" => "Discard changes?");
         }
         if m.key == "pending_missing" {
             return @tr("pending_missing" => "Skipped {0} changes: the document no longer exists", m.arg);
@@ -1277,6 +1307,9 @@ export global Messages {
         }
         if m.key == "session_manager_test_ok" {
             return @tr("session_manager_test_ok" => "Connected");
+        }
+        if m.key == "session_other_server" {
+            return @tr("session_other_server" => "\"{0}\" is still connected to its previous server. Disconnect it, then open it again to use the new address.", m.arg);
         }
         if m.key == "session_reconnect_action" {
             return @tr("session_reconnect_action" => "Reconnect");
@@ -1404,8 +1437,8 @@ export global Messages {
         if m.key == "undo_restored_one" {
             return @tr("undo_restored_one" => "Restored {0} document", m.arg);
         }
-        if m.key == "undo_snapshot_failed" {
-            return @tr("undo_snapshot_failed" => "Couldn't keep a copy of the deleted documents — this delete can't be undone.");
+        if m.key == "unsaved_quit_warning" {
+            return @tr("unsaved_quit_warning" => "Unsaved documents or validators that will be lost: {0}.", m.arg);
         }
         if m.key == "user_list_drop" {
             return @tr("user_list_drop" => "Drop");
@@ -1421,6 +1454,9 @@ export global Messages {
         }
         if m.key == "users_roles_toggle_users" {
             return @tr("users_roles_toggle_users" => "Users");
+        }
+        if m.key == "validator_constraint_locked" {
+            return @tr("validator_constraint_locked" => "This collection uses the \"constraint\" validation level. MongoDB does not allow changing its validator at that level, so it is read-only here.");
         }
         if m.key == "validator_editor_json_error" {
             return @tr("validator_editor_json_error" => "Invalid JSON, tree not updated: {0}", m.arg);

@@ -90,6 +90,8 @@ fn filter_opt(f: &str) -> Option<String> {
 pub async fn fetch_page(core: Core, r: PageRequest, progress: Sink<u64>) -> Result<PageResult, String> {
     let sort = build_sort(&r.sort);
     let projection = build_projection(r.hidden.iter());
+    // Without a sort the server may repeat or skip documents between pages.
+    let server_sort = sort.clone().or_else(|| Some(json!({ "_id": 1 }).to_string()));
     let timeout = r.timeout_ms;
     let run = |filter: Option<String>, sort: Option<String>, skip: usize, limit: usize| {
         let (core, session, db, coll, projection) = (core.clone(), r.session.clone(), r.db.clone(), r.coll.clone(), projection.clone());
@@ -102,7 +104,7 @@ pub async fn fetch_page(core: Core, r: PageRequest, progress: Sink<u64>) -> Resu
     if r.all {
         let (session, db, coll) = (r.session.clone(), r.db.clone(), r.coll.clone());
         // 0.6.0's Show all had no deadline; it is cancellable and capped by the 0.6.0 ceilings instead.
-        let docs = query::query_all(session, db, coll, filter_opt(&r.filter), sort.clone(), projection.clone(), Some(timeout.max(SHOW_ALL_TIMEOUT_MS)), progress, core.clone(), core.state::<AppState>())
+        let docs = query::query_all(session, db, coll, filter_opt(&r.filter), server_sort, projection.clone(), Some(timeout.max(SHOW_ALL_TIMEOUT_MS)), progress, core.clone(), core.state::<AppState>())
             .await
             .map_err(|e| crate::msg::raw_error_text(&e))?;
         return Ok(PageResult { docs, used_skip: 0, loaded: None });
@@ -121,7 +123,7 @@ pub async fn fetch_page(core: Core, r: PageRequest, progress: Sink<u64>) -> Resu
     if let PageFetchPlan::Keyset { filter_patch, reverse } = plan {
         if let Some(merged) = merge_keyset_filter(&r.filter, &filter_patch) {
             let dir = keyset_sort_dir(&r.sort).unwrap_or(SortDir::Asc);
-            let k_sort = if reverse { Some(json!({ "_id": -dir.as_i32() }).to_string()) } else { sort.clone() };
+            let k_sort = if reverse { Some(json!({ "_id": -dir.as_i32() }).to_string()) } else { server_sort.clone() };
             let mut docs = run(Some(merged), k_sort, 0, r.page_size).await?;
             // `$gt`/`$lt` only match `_id`s of the same BSON type: a short page while more documents
             // exist means some were skipped — fall back to `skip`.
@@ -136,7 +138,7 @@ pub async fn fetch_page(core: Core, r: PageRequest, progress: Sink<u64>) -> Resu
     }
     let (docs, used_skip) = match got {
         Some(g) => g,
-        None => (run(filter_opt(&r.filter), sort.clone(), skip, r.page_size).await?, skip),
+        None => (run(filter_opt(&r.filter), server_sort, skip, r.page_size).await?, skip),
     };
     let loaded = (!docs.is_empty()).then(|| Loaded {
         page: r.page,

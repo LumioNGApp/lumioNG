@@ -89,7 +89,11 @@ pub struct PeekState {
     pub loading: bool,
     pub error: Msg,
     pub saving: bool,
+    /// The load the running save belongs to.
+    save_seq: u64,
     pub stale: bool,
+    /// The last save was refused because the stored document changed: the next one overwrites it.
+    overwrite: bool,
     pub confirm: Confirm,
     pub source: Option<Source>,
     last_row: Option<Doc>,
@@ -139,10 +143,17 @@ impl PeekState {
         !self.read_only && self.doc.as_ref().is_some_and(|d| id_json(d).is_some()) && self.source.as_ref().is_some_and(|s| !s.coll.is_empty())
     }
 
+    /// Another document comes: a load or save still running for this one no longer applies.
+    fn leave_document(&mut self) {
+        self.seq += 1;
+        self.saving = false;
+        self.overwrite = false;
+    }
+
     /// Starts showing host row `row` (from `source`); the host fetches the full copy and calls
     /// [`Self::finish_load`] with the returned sequence number.
     pub fn begin_load(&mut self, row: Doc, source: Source, edit: bool) -> u64 {
-        self.seq += 1;
+        self.leave_document();
         self.open = true;
         self.loading = true;
         self.error = Msg::default();
@@ -203,7 +214,7 @@ impl PeekState {
         self.back.push(origin);
         let extra = self.back.len().saturating_sub(BACK_LIMIT);
         self.back.drain(..extra);
-        self.seq += 1; // an in-flight host load must not overwrite the referenced document
+        self.leave_document();
         self.open = true;
         self.loading = false;
         self.error = Msg::default();
@@ -235,7 +246,7 @@ impl PeekState {
             return true;
         }
         self.back.pop();
-        self.seq += 1;
+        self.leave_document();
         self.edit = false;
         self.draft = None;
         self.error = Msg::default();
@@ -332,6 +343,7 @@ impl PeekState {
 
     pub fn start_edit(&mut self) {
         let Some(doc) = self.doc.clone().filter(|_| self.can_edit()) else { return };
+        self.overwrite = false;
         self.draft_text = serde_json::to_string_pretty(&doc).unwrap_or_default();
         self.draft = Some(doc);
         self.draft_error = Msg::default();
@@ -366,6 +378,12 @@ impl PeekState {
         self.edit && self.draft.is_some() && !self.changes().is_empty()
     }
 
+    /// The document a save expects to find on the server, as JSON; `None` once the user was told it
+    /// changed (saving again overwrites).
+    pub fn expected_json(&self) -> Option<String> {
+        self.doc.as_ref().filter(|_| !self.overwrite).and_then(|d| serde_json::to_string(d).ok())
+    }
+
     /// Starts a save: `(id, source, before, after)`, `None` when nothing can be saved.
     pub fn save_request(&mut self) -> Option<(String, Source, Doc, Doc)> {
         if self.saving || !self.can_save() {
@@ -375,12 +393,17 @@ impl PeekState {
         let id = id_json(&doc)?;
         let src = self.source.clone().filter(|s| !s.coll.is_empty())?;
         self.saving = true;
+        self.save_seq = self.seq;
         self.error = Msg::default();
         Some((id, src, doc, self.draft.clone()?))
     }
 
-    /// The save finished: on success the saved document is shown in view mode.
-    pub fn save_done(&mut self, saved: Result<Doc, Msg>) -> bool {
+    /// The save of load `seq` finished: on success the saved document is shown in view mode.
+    /// `None`: another document shows by now.
+    pub fn save_done(&mut self, seq: u64, saved: Result<Doc, Msg>) -> Option<bool> {
+        if !self.saving || seq != self.save_seq || seq != self.seq {
+            return None;
+        }
         self.saving = false;
         match saved {
             Ok(d) => {
@@ -389,11 +412,13 @@ impl PeekState {
                 self.draft = None;
                 self.edit = false;
                 self.stale = false;
-                true
+                self.overwrite = false;
+                Some(true)
             }
             Err(e) => {
+                self.overwrite = e.key == crate::msg::DOCUMENT_CHANGED_KEY;
                 self.error = e;
-                false
+                Some(false)
             }
         }
     }
@@ -573,6 +598,7 @@ impl PeekState {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::msg::raw;
 
     fn doc(t: &str) -> Doc {
         serde_json::from_str(t).unwrap()
@@ -592,6 +618,40 @@ mod tests {
     }
 
     #[test]
+    fn a_save_refused_for_a_changed_document_overwrites_only_when_repeated() {
+        let mut p = PeekState::default();
+        let d = doc(r#"{"_id":1,"a":1}"#);
+        let seq = p.begin_load(d.clone(), src(), true);
+        p.finish_load(seq, Ok(d));
+        p.set_draft_text(r#"{"_id":1,"a":2}"#);
+        assert!(p.save_request().is_some());
+        assert_eq!(p.expected_json().as_deref(), Some(r#"{"_id":1,"a":1}"#));
+        p.save_done(seq, Err(raw("offline")));
+        assert!(p.save_request().is_some() && p.expected_json().is_some(), "another failure does not arm the overwrite");
+        p.save_done(seq, Err(crate::msg::msg(crate::msg::DOCUMENT_CHANGED_KEY, &[])));
+        assert!(p.edit && p.save_request().is_some());
+        assert_eq!(p.expected_json(), None);
+        p.save_done(seq, Ok(doc(r#"{"_id":1,"a":2}"#)));
+        assert!(p.expected_json().is_some());
+    }
+
+    #[test]
+    fn a_save_that_ends_after_another_document_opened_changes_nothing() {
+        let mut p = PeekState::default();
+        let (a, b) = (doc(r#"{"_id":1,"a":1}"#), doc(r#"{"_id":2,"a":1}"#));
+        let first = p.begin_load(a.clone(), src(), true);
+        p.finish_load(first, Ok(a));
+        p.set_draft_text(r#"{"_id":1,"a":2}"#);
+        p.save_request().unwrap();
+        let second = p.begin_load(b.clone(), src(), true);
+        p.finish_load(second, Ok(b));
+        p.set_draft_text(r#"{"_id":2,"a":9}"#);
+        assert_eq!(p.save_done(first, Ok(doc(r#"{"_id":1,"a":2}"#))), None);
+        assert_eq!(p.save_done(first, Err(crate::msg::msg(crate::msg::DOCUMENT_CHANGED_KEY, &[]))), None);
+        assert!(p.dirty() && p.expected_json().unwrap().contains("\"_id\":2"));
+    }
+
+    #[test]
     fn json_text_follows_the_shown_document() {
         let mut p = PeekState::default();
         let text = |p: &PeekState| p.data(false, 360.0, 1, true).text.to_string();
@@ -608,7 +668,8 @@ mod tests {
         p.start_edit();
         p.set_draft_text(r#"{"_id":1,"a":3}"#);
         let (_, _, _, after) = p.save_request().unwrap();
-        assert!(p.save_done(Ok(after)));
+        let seq = p.seq;
+        assert_eq!(p.save_done(seq, Ok(after)), Some(true));
         assert!(text(&p).contains("\"a\": 3"), "the saved document");
         let seq = p.begin_load(a.clone(), src(), false);
         p.finish_load(seq, Err(Msg::default()));
@@ -652,7 +713,8 @@ mod tests {
         assert_eq!((id.as_str(), s.coll.as_str()), ("1", "orders"));
         assert_eq!(before, row);
         assert!(p.save_request().is_none(), "one save at a time");
-        assert!(p.save_done(Ok(after.clone())));
+        let seq = p.seq;
+        assert_eq!(p.save_done(seq, Ok(after.clone())), Some(true));
         assert!(!p.edit);
         assert_eq!(p.doc.as_ref(), Some(&after));
     }

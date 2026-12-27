@@ -10,11 +10,13 @@ use super::collection_tabs::{CollectionTabs, DataTarget};
 use super::docs::{Ddl, Docs};
 use super::nav::{destination_label, work_title, CollectionView, DocMode, HostSection, NavState, Page, WorkId, WorkKind, WorkTab, Zone};
 use super::query::QueryTabs;
+use super::server::confirm::Ask;
 use super::server::gridfs::Bucket;
 use super::server::watch::Scope;
 use super::server::ServerTabs;
 use super::sessions::{parse_color, Sessions};
 use crate::bridge::{lock, Bridge};
+use crate::msg::msg;
 use crate::{AppWindow, NavUi, Theme, WorkTabItem};
 
 pub type NavSnapshot = NavState;
@@ -103,7 +105,7 @@ impl Nav {
         let me = self.clone();
         g.on_activate_work(move |id| me.activate_work(id.max(0) as WorkId));
         let me = self.clone();
-        g.on_close_work(move |id| me.close_work(id.max(0) as WorkId));
+        g.on_close_work(move |id| me.request_close(id.max(0) as WorkId));
         let me = self.clone();
         g.on_new_query(move || me.new_query());
         let me = self.clone();
@@ -141,12 +143,14 @@ impl Nav {
         self.apply();
     }
 
-    /// The session's work tabs are released (query editors, watch streams, compare state).
+    /// The session's work tabs are released (watch streams, compare state…); its Query tabs stay.
     pub fn session_closed(self: &Arc<Self>, id: &str) {
         let removed = lock(&self.st).close_session(id);
         self.dispose(removed);
+        super::undo::forget_session(id);
         if let Some(l) = self.links.get() {
             l.server.forget_session(id);
+            l.docs.cancel_jobs_of(id);
         }
         self.apply();
     }
@@ -165,6 +169,15 @@ impl Nav {
         let st = lock(&self.st);
         let t = st.work().iter().find(|t| t.id == id)?;
         st.db_for_session(&t.session)
+    }
+
+    /// The database selected on session `s`.
+    pub fn selected_db(&self, s: &str) -> Option<String> {
+        lock(&self.st).db_for_session(s)
+    }
+
+    pub fn session_open(&self, s: &str) -> bool {
+        lock(&self.st).nav(s).is_some()
     }
 
     pub fn focus_session(self: &Arc<Self>, id: &str) {
@@ -335,6 +348,12 @@ impl Nav {
             let id = st.open_query(s, saved_id)?;
             let t = st.work().iter().find(|t| t.id == id)?.clone();
             let WorkKind::Query { seq, .. } = t.kind else { return None };
+            // Runs go to the session's selected database: a tab opened for another one selects it.
+            if let Some(d) = db.filter(|d| !d.is_empty() && st.db_for_session(&t.session).as_deref() != Some(*d)) {
+                if let Some(n) = st.nav_mut(&t.session) {
+                    n.select_database(d);
+                }
+            }
             let sel_db = st.db_for_session(&t.session);
             (id, seq, t.session, sel_db)
         };
@@ -411,6 +430,27 @@ impl Nav {
     pub fn activate_work(self: &Arc<Self>, id: WorkId) {
         lock(&self.st).activate_work(id);
         self.apply();
+    }
+
+    /// Closes work tab `id`, asking first when its document has unsaved changes.
+    pub fn request_close(self: &Arc<Self>, id: WorkId) {
+        let Some(l) = self.links.get().filter(|l| l.docs.form_unsaved(id) || l.query.draft_unsaved(id)) else { return self.close_work(id) };
+        self.activate_work(id);
+        let ask = Ask {
+            title: msg("pending_discard_title", &[]),
+            message: msg("document_unsaved_close", &[]),
+            detail: String::new(),
+            action: msg("pending_discard", &[]),
+            expect: String::new(),
+            prod: false,
+        };
+        let me = self.clone();
+        self.b.with_ui(|ui| l.server.confirm.ask(ui, ask, move |_| me.close_work(id)));
+    }
+
+    /// Unsaved documents and validators of session `id`.
+    pub fn unsaved_of(&self, id: &str) -> usize {
+        self.links.get().map_or(0, |l| l.docs.unsaved(Some(id)))
     }
 
     pub fn close_work(self: &Arc<Self>, id: WorkId) {

@@ -19,7 +19,7 @@ use lumio_grid::GridAction;
 use slint::ComponentHandle;
 
 use super::{grid, QueryTabs};
-use crate::controllers::collection_edit::{cell_undo, commit_request, edit_seed, edit_value, EditKind};
+use crate::controllers::collection_edit::{cell_seed, cell_undo, commit_request, edit_seed, edit_value, fetch_doc, EditKind};
 use crate::controllers::collection_tabs::RefDeliver;
 use crate::controllers::docs::export::{ColumnChoice, Scope as ExportScope};
 use crate::controllers::peek::{self, Next, Source};
@@ -86,14 +86,15 @@ impl QueryTabs {
         let editable = self.provenance(id).is_some();
         let n = Self::picked(id, view, Some(r)).len().max(1);
         let doc = grid::doc(id, r);
-        let has_id = doc.as_ref().and_then(id_json).is_some();
+        let doc_id = doc.as_ref().and_then(id_json);
+        let has_id = doc_id.is_some();
         let has_path = path.is_some();
         let followable = path.as_deref().is_some_and(|p| followable_value(p, doc.as_ref().and_then(|d| get_by_path(d, p))).is_some());
         let has_recipe = self.with_tab(id, |t| t.result.recipe.is_some()).unwrap_or(false);
         let all_have_id = Self::picked(id, view, Some(r)).iter().all(|&i| grid::doc(id, i).as_ref().and_then(id_json).is_some());
         let linked = self.links.get().is_some();
         let count = n.to_string();
-        let cell_editable = path.as_deref().is_some_and(|p| edit_seed(p, doc.as_ref().and_then(|d| get_by_path(d, p))).is_some());
+        let cell_editable = path.as_deref().is_some_and(|p| doc.as_ref().and_then(|d| cell_seed(d, p)).is_some());
         let mut rows = vec![row(msg("peek_quick_look", &[]), "peek", true)];
         if editable {
             rows.push(row(msg("context_menu_open_document", &[]), "open", linked && has_id && n == 1));
@@ -133,7 +134,12 @@ impl QueryTabs {
         grid_menu::gate_writes(&mut rows, self.read_only(id));
         let me = self.clone();
         let p = path.clone().unwrap_or_default();
-        self.b.with_ui(|ui| grid_menu::show(ui, rows, x, y, move |a| me.row_menu_action(id, view, r, &p, a)));
+        self.b.with_ui(|ui| grid_menu::show(ui, rows, x, y, move |a| {
+            // A new page may have put another document on this row meanwhile.
+            if grid::doc(id, r).as_ref().and_then(id_json) == doc_id {
+                me.row_menu_action(id, view, r, &p, a);
+            }
+        }));
     }
 
     fn row_menu_action(self: &Arc<Self>, id: u64, view: u8, r: usize, path: &str, action: &str) {
@@ -183,13 +189,8 @@ impl QueryTabs {
     }
 
     fn open_document(self: &Arc<Self>, id: u64, r: usize) {
-        let (Some((docs, _)), Some(prov), Some(d)) = (self.links.get().cloned(), self.provenance(id), grid::doc(id, r)) else { return };
-        let core = self.b.core.clone();
-        let p = prov.clone();
-        self.b.run(Self::full_doc(core, Some(p), d), move |ui, res| match res {
-            Ok(full) => docs.request_document(&prov.0, &prov.1, &prov.2, crate::controllers::nav::DocMode::Edit, Some(full)),
-            Err(m) => toasts::push(ui, ToastLevel::Error, m),
-        });
+        let (Some((docs, _)), Some((s, d, c)), Some(doc)) = (self.links.get().cloned(), self.provenance(id), grid::doc(id, r)) else { return };
+        docs.request_document(&s, &d, &c, crate::controllers::nav::DocMode::Edit, Some(doc));
     }
 
     /// Export what the grid shows (0.6.0 `scopedMemory`): "Selected" and a result loaded whole
@@ -387,25 +388,29 @@ impl QueryTabs {
     }
 
     fn peek_save(self: &Arc<Self>, id: u64, then_continue: bool) {
-        let job = self.with_tab(id, |t| t.peek.save_request().map(|r| (t.session.clone(), r))).flatten();
-        let Some((session, (doc_id, src, before, after))) = job else { return self.refresh() };
+        let job = self.with_tab(id, |t| t.peek.save_request().map(|r| (t.session.clone(), t.peek.expected_json(), t.peek.seq, r))).flatten();
+        let Some((session, expected, seq, (doc_id, src, before, after))) = job else { return self.refresh() };
         self.refresh();
         let core = self.b.core.clone();
         let me = self.clone();
         let json = serde_json::to_string(&after).unwrap_or_default();
         let (s, d, c) = (session.clone(), src.db.clone(), src.coll.clone());
         self.b.run(
-            async move { mutation::replace_document(s, d, c, doc_id, json, None, core.state::<AppState>()).await.map_err(|e| error_msg(&e)) },
-            move |_, res| {
-                let ok = res.is_ok();
+            async move { mutation::replace_document(s, d, c, doc_id, json, expected, None, core.state::<AppState>()).await.map_err(|e| error_msg(&e)) },
+            move |ui, res| {
+                let (ok, failed) = (res.is_ok(), res.as_ref().err().cloned());
+                let mut shown = None;
                 let next = me.with_tab(id, |t| {
-                    t.peek.save_done(res.map(|()| after.clone()));
-                    if ok && then_continue {
+                    shown = t.peek.save_done(seq, res.map(|()| after.clone()));
+                    if shown == Some(true) && then_continue {
                         t.peek.continue_pending()
                     } else {
                         Next::Nothing
                     }
                 });
+                if let Some(e) = failed.filter(|_| shown.is_none()) {
+                    crate::controllers::toasts::push(ui, crate::ToastLevel::Error, e);
+                }
                 if ok {
                     undo::record(&session, &src.db, &src.coll, UndoKind::Replace { before, after });
                     me.after_write(id);
@@ -488,26 +493,52 @@ impl QueryTabs {
             return self.b.with_ui(|ui| ui.set_status(msg("query_run_selection_missing_id", &[])));
         };
         let original = get_by_path(&doc, path).cloned();
-        let Some((text, kind)) = edit_seed(path, original.as_ref()) else {
+        let Some((text, kind)) = cell_seed(&doc, path) else {
             return self.b.with_ui(|ui| ui.set_status(msg("err_inline_unsupported", &[])));
         };
-        if kind != EditKind::Modal {
+        // Only the table draws the in-cell editor.
+        let in_table = self.with_tab(id, |t| view_index(t.view)) == Some(0);
+        if in_table && kind != EditKind::Modal {
             return self.b.with_ui(|ui| {
                 ui.global::<CollUi>().set_edit_error(Msg::default());
                 grid::begin_inline_edit(id, r, path, &text);
             });
         }
+        let ns = (session, db, coll);
+        if !original.as_ref().is_some_and(|v| v.is_object() || v.is_array()) {
+            return self.open_edit_dialog(id, ns, doc_id, path, original, &text, kind);
+        }
+        // The rows may be projected: the whole stored value is edited, else its other fields are lost.
+        let (me, path, wanted) = (self.clone(), path.to_string(), doc_id.clone());
+        let read = fetch_doc(self.b.core.clone(), ns.clone(), doc_id.clone());
+        self.b.run(read, move |ui, res| {
+            let still = me.active_id() == Some(id) && grid::doc(id, r).as_ref().and_then(id_json) == Some(wanted);
+            match res {
+                _ if !still => {}
+                Ok(full) => {
+                    let value = get_by_path(&full, &path).cloned().or(original);
+                    if let Some((text, kind)) = edit_seed(&path, value.as_ref()) {
+                        me.open_edit_dialog(id, ns, doc_id, &path, value, &text, kind);
+                    }
+                }
+                Err(m) => toasts::push(ui, ToastLevel::Error, m),
+            }
+        });
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn open_edit_dialog(self: &Arc<Self>, id: u64, ns: (String, String, String), doc_id: String, path: &str, original: Option<serde_json::Value>, text: &str, kind: EditKind) {
         let me = self.clone();
         let p = path.to_string();
         self.b.with_ui(|ui| {
-            grid_menu::show_edit(ui, path, &text, true, move |typed| {
+            grid_menu::show_edit(ui, path, text, true, move |typed| {
                 let after = match edit_value(original.as_ref(), &kind, typed) {
                     Ok(v) => v,
                     Err(key) => return me.b.with_ui(|ui| ui.global::<CollUi>().set_edit_error(msg(key, &[]))),
                 };
                 me.b.with_ui(|ui| ui.global::<CollUi>().set_edit_open(false));
                 let edit = PendingEdit { id_json: doc_id.clone(), path: p.clone(), before: original.clone(), after };
-                me.write_edit(id, (session.clone(), db.clone(), coll.clone()), edit, None);
+                me.write_edit(id, ns.clone(), edit, None);
             });
         });
     }
@@ -521,7 +552,7 @@ impl QueryTabs {
         let Some(doc) = grid::doc(id, r) else { return };
         let Some(doc_id) = id_json(&doc) else { return };
         let original = get_by_path(&doc, path).cloned();
-        let Some((_, kind)) = edit_seed(path, original.as_ref()) else { return };
+        let Some((_, kind)) = cell_seed(&doc, path) else { return };
         let after = match edit_value(original.as_ref(), &kind, text) {
             Ok(v) => v,
             Err(key) => return self.b.with_ui(|ui| ui.global::<CollUi>().set_edit_error(msg(key, &[]))),
@@ -567,7 +598,7 @@ impl QueryTabs {
                 }
                 let editing = inline.filter(|(row, _)| grid::inline_edit(id).is_some_and(|e| e.row == *row && e.path == edit.path));
                 let res = match res {
-                    Ok((0, _)) => Err(msg("pending_missing_one", &[])),
+                    Ok((0, _)) => Err(msg("edit_changed_meanwhile", &[])),
                     Ok(_) => Ok(()),
                     Err(m) => Err(m),
                 };

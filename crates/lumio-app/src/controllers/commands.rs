@@ -205,9 +205,10 @@ pub fn command_enabled(id: &str, c: &CmdContext) -> bool {
         "file.newDocument" => c.sel_coll.is_some() && writable,
         "file.import" => c.sel_db.is_some() && writable,
         "file.export" => c.can_export,
-        "query.run" | "query.explain" | "query.history" => c.query_shown,
+        "query.run" => c.query_shown && !c.query_running,
+        "query.explain" | "query.history" => c.query_shown,
         "query.save" => c.query_shown || c.doc_form_can_save,
-        "query.runSelection" => c.query_shown && c.query_has_selection,
+        "query.runSelection" => c.query_shown && c.query_has_selection && !c.query_running,
         "query.stop" => c.query_shown && c.query_running,
         "query.aggregate" | "goto.data" | "goto.schema" | "goto.indexes" | "goto.info" => c.sel_coll.is_some(),
         "goto.host" => c.page.is_some(),
@@ -248,13 +249,16 @@ pub fn header_for(view: Option<ViewKey>) -> (Vec<&'static str>, Option<&'static 
 }
 
 /// The quit confirmation's lines (0.6.0: message, running tasks, uncommitted cell edits).
-pub fn quit_lines(jobs: usize, pending: usize) -> Vec<Msg> {
+pub fn quit_lines(jobs: usize, pending: usize, unsaved: usize) -> Vec<Msg> {
     let mut v = vec![msg("page_quit_message", &[])];
     if jobs > 0 {
         v.push(crate::msg::msg_count("jobs_running_warning", jobs));
     }
     if pending > 0 {
         v.push(crate::msg::msg_count("pending_quit_warning", pending));
+    }
+    if unsaved > 0 {
+        v.push(crate::msg::msg_count("unsaved_quit_warning", unsaved));
     }
     v
 }
@@ -305,7 +309,7 @@ impl Commands {
         // The system window's close button asks only when work would be lost.
         let me = self.clone();
         ui.window().on_close_requested(move || {
-            if me.lost_work() == (0, 0) {
+            if me.lost_work() == (0, 0, 0) {
                 return slint::CloseRequestResponse::HideWindow;
             }
             // Drawn above every other dialog, so it is asked even with one open.
@@ -402,16 +406,17 @@ impl Commands {
     }
 
     /// `(running background tasks, uncommitted cell edits)`.
-    fn lost_work(&self) -> (usize, usize) {
+    fn lost_work(&self) -> (usize, usize, usize) {
         let jobs = self.server.get().map_or(0, |s| s.jobs.running());
-        (jobs, self.tabs.pending_count())
+        let unsaved = self.docs.get().map_or(0, |d| d.unsaved(None)) + self.tabs.unsaved_drafts(None) + self.query.get().map_or(0, |q| q.unsaved_drafts());
+        (jobs, self.tabs.pending_count(), unsaved)
     }
 
     fn ask_quit(&self) {
-        let (jobs, pending) = self.lost_work();
+        let (jobs, pending, unsaved) = self.lost_work();
         self.b.with_ui(|ui| {
             let g = ui.global::<ShellUi>();
-            g.set_quit_lines(ModelRc::new(VecModel::from(quit_lines(jobs, pending))));
+            g.set_quit_lines(ModelRc::new(VecModel::from(quit_lines(jobs, pending, unsaved))));
             g.set_modal("quit".into());
         });
     }
@@ -535,7 +540,7 @@ impl Commands {
             "goto.prevTab" => self.nav.cycle_work(-1),
             "view.closeWorkTab" => {
                 if let Some(Zone::Work(w)) = snap.zone() {
-                    self.nav.close_work(w);
+                    self.nav.request_close(w);
                 }
             }
             "view.resetToDefault" => g.set_modal("reset".into()),
@@ -780,11 +785,12 @@ mod tests {
     #[test]
     fn quit_lines_warn_about_running_tasks_and_uncommitted_edits() {
         let keys = |v: Vec<Msg>| v.into_iter().map(|m| (m.key.to_string(), m.arg.to_string())).collect::<Vec<_>>();
-        assert_eq!(keys(quit_lines(0, 0)), [("page_quit_message".to_string(), String::new())]);
-        let l = keys(quit_lines(2, 1));
+        assert_eq!(keys(quit_lines(0, 0, 0)), [("page_quit_message".to_string(), String::new())]);
+        let l = keys(quit_lines(2, 1, 0));
         assert_eq!(l[1], ("jobs_running_warning".to_string(), "2".to_string()));
         assert_eq!(l[2].0, "pending_quit_warning_one");
-        assert_eq!(keys(quit_lines(0, 3))[1], ("pending_quit_warning".to_string(), "3".to_string()));
-        assert_eq!(keys(quit_lines(1200, 0))[1], ("jobs_running_warning".to_string(), "1,200".to_string()), "0.6.0 msgCount grouping");
+        assert_eq!(keys(quit_lines(0, 3, 0))[1], ("pending_quit_warning".to_string(), "3".to_string()));
+        assert_eq!(keys(quit_lines(1200, 0, 0))[1], ("jobs_running_warning".to_string(), "1,200".to_string()), "0.6.0 msgCount grouping");
+        assert_eq!(keys(quit_lines(0, 0, 2))[1], ("unsaved_quit_warning".to_string(), "2".to_string()));
     }
 }

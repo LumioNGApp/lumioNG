@@ -77,6 +77,7 @@ impl QueryTabs {
                 lib.loaded = true;
                 match res {
                     Ok(nodes) => {
+                        lib.stored = nodes.clone();
                         lib.nodes = nodes;
                         lib.load_error = None;
                     }
@@ -96,10 +97,23 @@ impl QueryTabs {
 
     /// Writes the whole library; `toast` on success (0.6.0 toasts Save / Save as).
     pub(super) fn persist_library(self: &Arc<Self>, toast: Option<&'static str>) {
-        let nodes = lock(&self.lib).nodes.clone();
         let core = self.b.core.clone();
         let me = self.clone();
-        self.b.run(async move { query_library::save_query_library(core, nodes) }, move |ui, res| {
+        let saver = self.clone();
+        let save = move || {
+            let _one = lock(&saver.lib_save);
+            let (base, sent) = {
+                let lib = lock(&saver.lib);
+                (lib.stored.clone(), lib.nodes.clone())
+            };
+            let stored = query_library::save_query_library(core, base, sent.clone())?;
+            // Changes made while it was being written stay.
+            let mut lib = lock(&saver.lib);
+            lib.nodes = lumio_core::query_library::merge(&sent, &lib.nodes, &stored);
+            lib.stored = stored;
+            Ok::<(), lumio_core::error::AppError>(())
+        };
+        self.b.run(async move { save() }, move |ui, res| {
             let err = res.err().map(|e| raw_error_text(&e));
             lock(&me.lib).save_error = err.clone();
             match (err, toast) {
@@ -259,7 +273,8 @@ impl QueryTabs {
             lock(&self.st).replace_with = Some((id, e.script));
             self.set_dialog("replace", "", false);
         } else {
-            editor::set_text(id, &e.script);
+            self.load_script(id, &e.script);
+            self.refresh();
         }
     }
 

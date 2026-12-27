@@ -3,8 +3,7 @@
 //! CSV file into a collection, a SQL dump into one or several collections, or several files /
 //! a folder into one collection each (database level), with `.metadata.json` sidecars restored.
 //!
-//! Only SQL imports can be cancelled mid-file (core has no cancel flag for the others); a batch
-//! stops between files. Not ported: the command log.
+//! Every import can be cancelled; documents already written stay. Not ported: the command log.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -13,7 +12,7 @@ use lumio_core::csv_import::{CsvColumnPreview, CsvDelimiter};
 use lumio_core::error::AppError;
 use lumio_core::services::import_export::{self as ie, ExportProgress, ImportResult, InsertMode};
 use lumio_core::services::{admin, csv, index, sql};
-use lumio_core::state::AppState;
+use lumio_core::state::{with_run_cancel, AppState};
 use lumio_core::value_infer::InferOptions;
 use lumio_core::{Core, Sink};
 use lumio_domain::collection_metadata::{metadata_path_for, parse_metadata_bundle};
@@ -174,7 +173,8 @@ async fn import_file(
         ImportFormat::Csv => csv::csv_import_commit(session.clone(), db.clone(), coll.clone(), path, csv_opts.0, csv_opts.1, mode, sink, state).await,
         _ => ie::import_documents(session.clone(), db.clone(), coll.clone(), path, mode, sink, state).await,
     };
-    let meta_err = match (&res, metadata) {
+    let cancelled = lumio_core::state::run_cancel().load(Ordering::SeqCst);
+    let meta_err = match (&res, metadata.filter(|_| !cancelled)) {
         (Ok(_), Some(bundle)) => restore_metadata(&core, &session, &db, &coll, &bundle).await.err(),
         _ => None,
     };
@@ -522,7 +522,7 @@ impl Docs {
         };
         g.set_progress_known(false);
         g.set_current_table("".into());
-        // Status-bar background task; SQL and batch imports can be cancelled from there.
+        // Status-bar background task, cancellable from there too.
         let target = if !batch.is_empty() && format.is_none() {
             db.clone()
         } else if format == Some(ImportFormat::Sql) {
@@ -531,9 +531,8 @@ impl Docs {
         } else {
             format!("{db}.{}", g.get_target().trim())
         };
-        let cancellable = format == Some(ImportFormat::Sql) || (!batch.is_empty() && format.is_none());
         let canceller = self.clone();
-        let job = self.register_job(&ui, "jobs_import_label", &target, cancellable.then(|| Box::new(move || canceller.cancel_import()) as Box<dyn Fn() + Send + Sync>));
+        let job = self.register_job(&ui, "jobs_import_label", &target, Some(Box::new(move || canceller.cancel_import())));
         if let Some(s) = lock(&self.import).as_mut() {
             s.job = job;
             s.background = false;
@@ -564,10 +563,10 @@ impl Docs {
                     });
                 });
                 self.b.run(
-                    async move {
+                    with_run_cancel(cancel, async move {
                         let target = (!target.is_empty()).then_some(target);
                         sql::sql_import_commit(session, db, path, tables, target, mode, sink, core.state::<AppState>()).await
-                    },
+                    }),
                     move |ui, res| {
                         {
                             let mut st = lock(&me.import);
@@ -592,11 +591,12 @@ impl Docs {
             Some(format) => {
                 let coll = g.get_target().trim().to_string();
                 let sink = progress_sink(ui.as_weak());
-                self.b.run(import_file(core, session, db, coll, path, format, mode, csv_opts, metadata, sink), move |ui, (res, meta_err)| {
+                self.b.run(with_run_cancel(cancel, import_file(core, session, db, coll, path, format, mode, csv_opts, metadata, sink)), move |ui, (res, meta_err)| {
                     {
                         let mut st = lock(&me.import);
                         let Some(s) = st.as_mut() else { return };
                         s.phase = Phase::Done;
+                        s.cancelled = s.cancel.load(Ordering::SeqCst);
                         match res {
                             Ok(r) => s.results = vec![result_row("", &r)],
                             Err(e) => s.error = Some(error_msg(&e)),
@@ -615,7 +615,7 @@ impl Docs {
         let me = self.clone();
         let weak = self.b.ui.clone();
         self.b.run(
-            async move {
+            with_run_cancel(cancel.clone(), async move {
                 for (i, path, format, coll) in items {
                     if cancel.load(Ordering::SeqCst) {
                         let me = me.clone();
@@ -647,7 +647,7 @@ impl Docs {
                             match res {
                                 Ok(r) => {
                                     let err = r.errors.first().map(|e| raw(e.clone())).or(meta_err.map(|e| error_msg(&e)));
-                                    let status = if err.is_some() && r.inserted == 0 { "failed" } else { "done" };
+                                    let status = if cancel.load(Ordering::SeqCst) { "cancelled" } else if err.is_some() && r.inserted == 0 { "failed" } else { "done" };
                                     (status, Some(r.inserted), err)
                                 }
                                 Err(e) => ("failed", None, Some(error_msg(&e))),
@@ -657,7 +657,7 @@ impl Docs {
                     let me = me.clone();
                     let _ = weak.upgrade_in_event_loop(move |ui| me.batch_update(&ui, i, status, inserted, error, true));
                 }
-            },
+            }),
             // Each file reports through `batch_update`; the last one flips the phase to Done.
             |_, ()| {},
         );
@@ -720,16 +720,19 @@ impl Docs {
         }
     }
 
-    fn cancel_import(self: &Arc<Self>) {
-        let (session, sql) = {
-            let st = lock(&self.import);
-            let Some(s) = st.as_ref().filter(|s| s.phase == Phase::Running) else { return };
+    /// Its session closed: a running import or export of `session` stops.
+    pub fn cancel_jobs_of(&self, session: &str) {
+        if lock(&self.import).as_ref().is_some_and(|s| s.session == session) {
+            self.cancel_import();
+        }
+        if let Some(s) = lock(&self.export).as_ref().filter(|s| s.session == session && s.is_running()) {
             s.cancel.store(true, Ordering::SeqCst);
-            (s.session.clone(), s.format == Some(ImportFormat::Sql))
-        };
-        if sql {
-            let core = self.b.core.clone();
-            self.b.run(async move { sql::cancel_import(session, core.state::<AppState>()).await }, |_, _| {});
+        }
+    }
+
+    fn cancel_import(&self) {
+        if let Some(s) = lock(&self.import).as_ref().filter(|s| s.phase == Phase::Running) {
+            s.cancel.store(true, Ordering::SeqCst);
         }
     }
 
@@ -836,6 +839,7 @@ impl Docs {
                     .map(|(t, c)| SqlTableRow {
                         name: t.table.as_str().into(),
                         rows: t.row_count.to_string().into(),
+                        unreadable: t.unreadable.min(i32::MAX as u64) as i32,
                         cols: t.columns.len() as i32,
                         columns: t.columns.iter().map(|c| format!("{}: {}", c.name, c.inferred_type)).collect::<Vec<_>>().join(", ").into(),
                         checked: *c,
@@ -868,7 +872,6 @@ impl Docs {
             g.set_cancelled(s.cancelled);
             g.set_error(s.error.clone().unwrap_or_default());
             g.set_metadata_error(s.metadata_error.clone().unwrap_or_default());
-            g.set_can_cancel(s.format == Some(ImportFormat::Sql) || !s.batch.is_empty());
         }
         self.push_import_status(ui);
     }

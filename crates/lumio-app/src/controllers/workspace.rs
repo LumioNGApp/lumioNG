@@ -19,7 +19,7 @@ use std::time::Duration;
 use lumio_core::registry::SavedConnection;
 use lumio_core::services::connection;
 use lumio_domain::environment::Environment;
-use lumio_domain::session::saved_session_id;
+use lumio_domain::session::{saved_conn_id, saved_session_id};
 use lumio_domain::workspace_snapshot::{parse_snapshot, restore_plan, snapshot, snapshot_to_json, KnownConnection, LiveTab, PlannedConnection, RestorePlan, SnapshotKind, SnapshotTab};
 use slint::ComponentHandle;
 
@@ -48,6 +48,9 @@ struct State {
     saved: Vec<SavedConnection>,
     connected: HashSet<i64>,
     unlock_cancelled: bool,
+    /// Tabs not brought back (connection failed, skipped, vault locked): kept in every snapshot and
+    /// reopened once their connection is open.
+    held: Vec<SnapshotTab>,
     /// What the last written snapshot was built from: an unchanged one is not rebuilt.
     last: Option<SaveKey>,
 }
@@ -62,6 +65,7 @@ struct SaveKey {
     queries: Vec<QueryTabVersion>,
     query_active: Option<usize>,
     conns: Vec<Option<i64>>,
+    held: usize,
 }
 
 pub struct Workspace {
@@ -203,12 +207,12 @@ impl Workspace {
     /// Reads the last snapshot and offers it; settles at once when there is nothing to restore.
     pub fn init(self: &Arc<Self>) {
         let Some(snap) = parse_snapshot(self.prefs.get(SNAPSHOT_KEY).as_deref()).filter(|s| !s.tabs.is_empty()) else {
-            return self.settle();
+            return self.settle(Vec::new());
         };
         let (core, me) = (self.b.core.clone(), self.clone());
         self.b.run(async move { connection::list_connections(core).await }, move |_, res| match res {
             Ok(saved) => me.offer(&snap, saved),
-            Err(_) => me.settle(),
+            Err(_) => me.settle(snap.tabs),
         });
     }
 
@@ -218,7 +222,7 @@ impl Workspace {
             saved.iter().map(|c| KnownConnection { id: i64::from(c.id), label: c.label.clone(), environment: Environment::parse(&c.environment).unwrap_or_default() }).collect();
         let plan = collapsed(restore_plan(snap, &known));
         if plan.tab_count == 0 {
-            return self.settle();
+            return self.settle(Vec::new());
         }
         {
             let mut st = lock(&self.st);
@@ -243,7 +247,7 @@ impl Workspace {
                     me.b.with_ui(|ui| me.push(ui));
                 } else {
                     me.focus_target(&p2);
-                    me.settle();
+                    me.settle(me.not_restored(&p2));
                 }
             }));
         } else {
@@ -251,7 +255,7 @@ impl Workspace {
             let p2 = plan.clone();
             self.restore_connections(plan, conns, Box::new(move |me| {
                 me.focus_target(&p2);
-                me.settle();
+                me.settle(me.not_restored(&p2));
             }));
         }
     }
@@ -259,10 +263,50 @@ impl Workspace {
     /// "Start fresh" (stage restore) or "Skip these" (stage prod: the DEV / STAGING tabs stay).
     fn decline(self: &Arc<Self>) {
         let Some((stage, plan)) = lock(&self.st).prompt.take() else { return };
-        if stage == "prod" {
-            self.focus_target(&plan);
+        if stage != "prod" {
+            return self.settle(Vec::new());
         }
-        self.settle();
+        self.focus_target(&plan);
+        self.settle(self.not_restored(&plan));
+    }
+
+    /// The planned tabs whose connection was not opened.
+    fn not_restored(&self, plan: &RestorePlan) -> Vec<SnapshotTab> {
+        let st = lock(&self.st);
+        plan.tabs.iter().filter(|t| !st.connected.contains(&t.conn_id)).cloned().collect()
+    }
+
+    /// Reopens the held tabs of connections that are open by now, without moving what is on screen.
+    /// A destination chosen meanwhile stays.
+    fn reopen_held(&self) {
+        let live = |conn: i64| {
+            let id = u32::try_from(conn).ok().map(saved_session_id)?;
+            self.sessions.session_info(&id).filter(|s| s.live).map(|_| id)
+        };
+        let ready: Vec<SnapshotTab> = {
+            let all = std::mem::take(&mut lock(&self.st).held);
+            let (ready, held) = all.into_iter().partition(|t| live(t.conn_id).is_some());
+            lock(&self.st).held = held;
+            ready
+        };
+        if ready.is_empty() {
+            return;
+        }
+        let shown = self.nav.snapshot().shown_work().map(|w| w.id);
+        let active = self.nav.active_session_id();
+        let mut conns: Vec<i64> = ready.iter().map(|t| t.conn_id).collect();
+        conns.sort_unstable();
+        conns.dedup();
+        for conn in conns {
+            let chosen = live(conn).is_some_and(|s| self.nav.selected_db(&s).is_some());
+            let tabs = ready.iter().filter(|t| t.conn_id == conn && (t.kind == SnapshotKind::Query || (t.db.is_some() && !chosen))).cloned().collect();
+            self.open_tabs(conn, tabs);
+        }
+        match (shown, active) {
+            (Some(w), _) => self.nav.activate_work(w),
+            (None, Some(a)) => self.nav.focus_destination(&a),
+            _ => {}
+        }
     }
 
     /// Reconnects `conns` one after another, reopening each one's tabs; then `then`.
@@ -314,6 +358,7 @@ impl Workspace {
         let Ok(id) = u32::try_from(conn_id) else { return };
         let session = saved_session_id(id);
         lock(&self.st).connected.insert(conn_id);
+        let query_db = tabs.iter().filter(|t| t.kind == SnapshotKind::Query).find_map(|t| t.db.clone());
         for t in tabs {
             match (t.kind, t.db, t.coll) {
                 (SnapshotKind::Query, ..) => {
@@ -326,6 +371,10 @@ impl Workspace {
                 (SnapshotKind::Collection, Some(db), None) => self.nav.restore_selection(&session, &db, None),
                 _ => {}
             }
+        }
+        // Query tabs run on the selected database: without a restored destination, select theirs.
+        if let Some(db) = query_db.filter(|_| self.nav.selected_db(&session).is_none()) {
+            self.nav.restore_selection(&session, &db, None);
         }
     }
 
@@ -351,10 +400,12 @@ impl Workspace {
         self.b.with_ui(|ui| toasts::push(ui, ToastLevel::Error, msg("workspace_restore_connect_failed", &[&label])));
     }
 
-    fn settle(self: &Arc<Self>) {
+    /// The offer is answered; `held`: the tabs that could not be brought back.
+    fn settle(self: &Arc<Self>, held: Vec<SnapshotTab>) {
         let (cancelled, restored) = {
             let mut st = lock(&self.st);
             st.prompt = None;
+            st.held = held;
             let restored = st.connected.len();
             st.connected.clear();
             st.saved.clear();
@@ -379,6 +430,7 @@ impl Workspace {
         if !lock(&self.st).ready {
             return;
         }
+        self.reopen_held();
         let snap = self.nav.snapshot();
         let dests: Vec<SessionDest> = snap
             .sessions()
@@ -390,16 +442,18 @@ impl Workspace {
             })
             .collect();
         let dest_active = snap.active().and_then(|a| dests.iter().position(|d| d.session == a));
-        let conn_of = |session: &str| self.sessions.session_info(session).and_then(|i| i.conn_id).map(i64::from);
+        let conn_of = |session: &str| self.sessions.session_info(session).and_then(|i| i.conn_id).or_else(|| saved_conn_id(session)).map(i64::from);
         // Copying and escaping every query text is skipped while nothing changed (the timer's usual case).
         let (versions, query_active) = self.query.get().map(|q| q.open_tab_versions()).unwrap_or_default();
         let conns = dests.iter().map(|d| d.session.as_str()).chain(versions.iter().map(|v| v.1.as_str())).map(conn_of).collect();
-        let key = SaveKey { dests, dest_active, queries: versions, query_active, conns };
+        let held = lock(&self.st).held.clone();
+        let key = SaveKey { dests, dest_active, queries: versions, query_active, conns, held: held.len() };
         if lock(&self.st).last.as_ref() == Some(&key) {
             return;
         }
         let (queries, query_active) = self.query.get().map(|q| q.open_tabs()).unwrap_or_default();
-        let (live, active) = capture(&key.dests, key.dest_active, &queries, query_active, conn_of);
+        let (mut live, active) = capture(&key.dests, key.dest_active, &queries, query_active, conn_of);
+        live.extend(held.into_iter().map(|t| LiveTab { kind: t.kind, conn_id: Some(t.conn_id), db: t.db, coll: t.coll, filter_text: t.filter_text, script_text: t.script_text }));
         let text = snapshot_to_json(&snapshot(&live, active)).to_string();
         lock(&self.st).last = Some(key);
         self.prefs.set(SNAPSHOT_KEY, &text);

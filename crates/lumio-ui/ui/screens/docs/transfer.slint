@@ -205,6 +205,7 @@ export component ImportDialog inherits Modal {
                         toggled => { ImportUi.sql-toggle(i); }
                     }
                     Text { text: t.columns; color: Theme.muted; overflow: elide; font-size: Theme.font-size * 0.85; }
+                    if t.unreadable > 0: Text { text: @tr("sql_import_unreadable" => "Cannot be read and will be skipped: {0}", t.unreadable); color: Theme.warn-fg; overflow: elide; font-size: Theme.font-size * 0.85; }
                 }
             }
         }
@@ -303,7 +304,7 @@ export component ImportDialog inherits Modal {
             text: @tr("jobs_background" => "Run in background");
             clicked => { ImportUi.background(); }
         }
-        if ImportUi.phase == "running" && ImportUi.can-cancel: DialogButton {
+        if ImportUi.phase == "running": DialogButton {
             text: @tr("common_cancel" => "Cancel");
             clicked => { ImportUi.cancel(); }
         }
@@ -356,6 +357,11 @@ export component ExportWizard inherits Modal {
                 ExportUi.format = v == "CSV" ? "csv" : v == "BSON" ? "bson" : v == "SQL" ? "sql" : "json";
                 ExportUi.format-changed();
             }
+        }
+        if ExportUi.format == "sql": ComboBox {
+            model: ["PostgreSQL / SQLite / SQL Server", "MySQL / MariaDB"];
+            current-index: ExportUi.mysql ? 1 : 0;
+            selected => { ExportUi.mysql = self.current-index == 1; }
         }
     }
     if ExportUi.phase == "setup": Muted {

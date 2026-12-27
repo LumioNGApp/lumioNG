@@ -33,7 +33,6 @@ const TOAST_TTL: Duration = Duration::from_secs(10);
 /// Most documents one delete keeps for undo (0.6.0 `UNDO_DELETE_CAP`); above it the delete is irreversible.
 pub const UNDO_DELETE_CAP: usize = 1000;
 
-/// `(session, db, coll)` an undo wrote to.
 /// `(window, session, db, coll, _id of the document the undo rewrote / removed — None for restores)`.
 type ChangedHook = Box<dyn Fn(&AppWindow, &str, &str, &str, Option<&str>) + Send + Sync>;
 
@@ -70,6 +69,18 @@ pub fn get() -> Option<Arc<Undo>> {
 pub fn record(session: &str, db: &str, coll: &str, kind: UndoKind) {
     if let Some(u) = get() {
         u.record(session, db, coll, kind, true);
+    }
+}
+
+/// Drops the entries of a closed session: its id may next name another server. UI thread.
+pub fn forget_session(session: &str) {
+    if let Some(u) = get() {
+        {
+            let mut st = lock(&u.st);
+            st.entries.retain(|e| e.session_id != session);
+            st.conflict.take_if(|e| e.session_id == session);
+        }
+        u.b.with_ui(|ui| u.push_flag(ui));
     }
 }
 
@@ -219,7 +230,12 @@ impl Undo {
             move |ui, (entry, res, conflict)| {
                 lock(&me.st).busy = false;
                 if conflict {
-                    lock(&me.st).conflict = Some(entry);
+                    let mut st = lock(&me.st);
+                    // Not when its session closed meanwhile.
+                    if st.entries.iter().any(|e| e.id == entry.id) {
+                        st.conflict = Some(entry);
+                    }
+                    drop(st);
                     return me.push_flag(ui);
                 }
                 me.finish(ui, &entry, res);
@@ -313,7 +329,7 @@ async fn apply(core: &lumio_core::Core, e: &UndoEntry) -> Result<Applied, Msg> {
         UndoKind::Replace { before, .. } => {
             let id = id_of(e).ok_or_else(|| msg("undo_gone", &[]))?;
             let json = serde_json::to_string(before).unwrap_or_default();
-            mutation::replace_document(s, d, c, id, json, None, state()).await.map_err(|err| error_msg(&err))?;
+            mutation::replace_document(s, d, c, id, json, None, None, state()).await.map_err(|err| error_msg(&err))?;
             Ok(Applied::Done)
         }
         UndoKind::Cell(cell) => {

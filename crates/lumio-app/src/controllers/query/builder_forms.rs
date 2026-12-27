@@ -29,7 +29,15 @@ pub struct Row {
 }
 
 fn row(kind: &'static str, a: &str, b: &str, c: &str, idx: i32, removable: bool) -> Row {
-    Row { kind, a: a.into(), b: b.into(), c: c.into(), idx, removable }
+    // A variable shows with both its `$`.
+    let var = |s: &str| if s.starts_with('$') && matches!(kind, "by" | "acc") { format!("${s}") } else { s.to_string() };
+    Row { kind, a: var(a), b: b.into(), c: c.into(), idx, removable }
+}
+
+/// The value of a project row; a renamed variable shows with both its `$`.
+fn shown_value(e: &ProjectEntry) -> String {
+    let v = e.value.as_deref().unwrap_or("");
+    if e.mode == ProjectMode::Rename && v.starts_with('$') { format!("${v}") } else { v.to_string() }
 }
 
 /// The form's kind name for the window ("" = not a structured form).
@@ -72,7 +80,7 @@ pub fn rows(form: &StageForm) -> (bool, Vec<Row>) {
             (
                 false,
                 p.iter()
-                    .map(|e| row("proj", &e.field, "", e.value.as_deref().unwrap_or(""), m.iter().position(|x| *x == e.mode).unwrap_or(0) as i32, true))
+                    .map(|e| row("proj", &e.field, "", &shown_value(e), m.iter().position(|x| *x == e.mode).unwrap_or(0) as i32, true))
                     .collect(),
             )
         }
@@ -95,11 +103,28 @@ fn name_for(op: GroupOp, field: &str) -> String {
     }
 }
 
+/// A field path as the models keep it: without the `$` of a field reference; `$$NAME` (a variable)
+/// keeps one, because building adds the other.
+pub fn typed_path(text: &str) -> &str {
+    text.strip_prefix('$').unwrap_or(text)
+}
+
 /// Edits row `i` (as listed by [`rows`]): `field` = `a` | `c` (text) | `idx` (ComboBox index) |
 /// `check` (`"true"` / `"false"`, `i` ignored). Returns whether anything changed.
 pub fn edit(form: &mut StageForm, i: usize, field: &str, value: &str) -> bool {
     let before = form.clone();
+    // A field path typed with its `$` is the same field; only references can name a variable.
     let v = value.trim();
+    let reference = match form {
+        StageForm::Group(_) => field == "a",
+        StageForm::Project(_) | StageForm::AddFields(_) => field == "c",
+        _ => false,
+    };
+    let v = match field {
+        "a" | "c" if reference => typed_path(v),
+        "a" | "c" => v.trim_start_matches('$'),
+        _ => v,
+    };
     let idx = value.parse::<usize>().unwrap_or(0);
     let m = modes(form);
     match form {
@@ -175,6 +200,18 @@ pub fn edit(form: &mut StageForm, i: usize, field: &str, value: &str) -> bool {
     *form != before
 }
 
+/// A row without its field, name or source yet.
+pub fn has_blank_name(form: &StageForm) -> bool {
+    match form {
+        StageForm::Group(g) => g.by.iter().flatten().any(String::is_empty) || g.accumulators.iter().any(|a| a.name.is_empty() || a.field.as_deref() == Some("")),
+        StageForm::Sort(s) => s.iter().any(|k| k.field.is_empty()),
+        StageForm::Project(p) | StageForm::AddFields(p) => p.iter().any(|e| e.field.is_empty() || (e.mode == ProjectMode::Rename && e.value.as_deref().unwrap_or("").is_empty())),
+        StageForm::Unwind(u) => u.path.is_empty(),
+        StageForm::Unset(f) => f.iter().any(String::is_empty),
+        _ => false,
+    }
+}
+
 /// "+ field" / "+ calculation" / "+ sort field": `what` = `by` | `acc` | `sort` | `proj` | `unset`.
 pub fn add(form: &mut StageForm, what: &str) -> bool {
     match (form, what) {
@@ -236,6 +273,18 @@ mod tests {
     }
 
     // GroupForm.svelte: by fields, "all documents", calculations (count drops its field).
+    #[test]
+    fn a_variable_stays_a_variable() {
+        let mut f = StageForm::AddFields(vec![ProjectEntry { field: "at".into(), mode: ProjectMode::Rename, value: Some(String::new()) }]);
+        assert!(edit(&mut f, 0, "c", "$$NOW"));
+        assert_eq!(build_stage_form(&f), serde_json::json!({ "at": "$$NOW" }));
+        assert_eq!(rows(&f).1[0].c, "$$NOW");
+        edit(&mut f, 0, "c", "$total");
+        assert_eq!(build_stage_form(&f), serde_json::json!({ "at": "$total" }));
+        edit(&mut f, 0, "a", "$x");
+        assert_eq!(build_stage_form(&f), serde_json::json!({ "x": "$total" }));
+    }
+
     #[test]
     fn group_form_edits() {
         let mut f = form("$group", json!({ "_id": "$city", "n": { "$sum": 1 } }));

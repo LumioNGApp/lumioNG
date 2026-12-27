@@ -179,6 +179,8 @@ export global SessionsUi {
     in property <string> confirm-label;
     // Uncommitted cell edits in the session's tabs (disconnect warning).
     in property <int> confirm-pending;
+    // Unsaved documents and validators of the session.
+    in property <int> confirm-unsaved;
     callback confirm-disconnect();
 }
 

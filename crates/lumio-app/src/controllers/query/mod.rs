@@ -203,6 +203,8 @@ pub struct Tab {
     expanded: HashSet<usize>,
     elapsed_ms: Option<u64>,
     error: Option<Text>,
+    /// Failure of the builder preview asked for last (never of a run).
+    preview_error: Option<Text>,
     result: ResultSnapshot,
     ack: Option<String>,
     explain: ExplainState,
@@ -232,6 +234,32 @@ impl Tab {
     fn show_result(&mut self) {
         self.bottom_log = false;
         self.bottom_collapsed = false;
+    }
+
+    /// Drops the preview on its way, if any.
+    fn abandon_preview(&mut self) {
+        self.builder.preview_seq += 1;
+        if let Some(task) = self.builder.preview_task.take() {
+            task.abort();
+        }
+        self.preview_loading = false;
+        self.preview_error = None;
+    }
+
+    /// Forgets everything the last run showed.
+    fn clear_results(&mut self) {
+        self.gen += 1;
+        self.page_loading = None;
+        self.abandon_preview();
+        self.error = None;
+        self.console.clear();
+        self.expanded.clear();
+        self.result = ResultSnapshot::default();
+        self.ack = None;
+        self.preview_stash = None;
+        self.preview = None;
+        // `gen` goes on, so a late reply to an older explain is told apart.
+        self.explain = ExplainState { after_run: self.explain.after_run, gen: self.explain.gen + 1, ..Default::default() };
     }
 }
 
@@ -277,6 +305,8 @@ pub struct RunDone {
 #[derive(Default)]
 struct LibState {
     nodes: Vec<QueryNode>,
+    /// The list as last loaded or saved.
+    stored: Vec<QueryNode>,
     loaded: bool,
     load_error: Option<String>,
     save_error: Option<String>,
@@ -330,6 +360,8 @@ pub struct QueryTabs {
     prefs: Arc<Prefs>,
     st: Mutex<State>,
     lib: Mutex<LibState>,
+    /// One library save at a time, each with the list as it is then.
+    lib_save: Mutex<()>,
     pub history: history::History,
     fields: Mutex<FieldCache>,
     /// Document form / export screens and the collection tabs (delete confirmation, open a tab).
@@ -347,6 +379,7 @@ impl QueryTabs {
             prefs,
             st: Mutex::new(State::default()),
             lib: Mutex::new(LibState::default()),
+            lib_save: Mutex::new(()),
             history,
             fields: Mutex::new(FieldCache::default()),
             links: std::sync::OnceLock::new(),
@@ -437,7 +470,9 @@ impl QueryTabs {
         on!(on_move_match_first, |me| me.move_match_first());
         on!(on_copy_suggestion, |me| me.copy_suggestion());
         on!(on_create_index, |me| me.ask_create_index());
-        on!(on_refresh_explain, |me| me.start_explain());
+        on!(on_refresh_explain, |me| if let Some(id) = me.active_id() {
+            me.start_explain(id);
+        });
         on!(on_settings_changed, |me| me.settings_changed());
         on!(on_dialog_confirm, |me| me.dialog_confirm(false));
         on!(on_dialog_dont_ask, |me| me.dialog_confirm(true));
@@ -529,6 +564,7 @@ impl QueryTabs {
                 gen: 0,
                 page_loading: None,
                 preview_loading: false,
+                preview_error: None,
                 cancel: Arc::default(),
                 console: Vec::new(),
                 expanded: HashSet::new(),
@@ -695,6 +731,15 @@ impl QueryTabs {
     }
 
     /// Runs `f` on tab `id` (if still open).
+    /// Tabs whose drawer holds unsaved changes.
+    pub fn unsaved_drafts(&self) -> usize {
+        lock(&self.st).tabs.iter().filter(|t| t.peek.dirty()).count()
+    }
+
+    pub fn draft_unsaved(&self, id: u64) -> bool {
+        self.with_tab(id, |t| t.peek.dirty()).unwrap_or(false)
+    }
+
     fn with_tab<R>(&self, id: u64, f: impl FnOnce(&mut Tab) -> R) -> Option<R> {
         let mut st = lock(&self.st);
         st.tabs.iter_mut().find(|t| t.id == id).map(f)
@@ -793,10 +838,37 @@ impl QueryTabs {
         self.sessions.session_info(session).map(|i| i.label).unwrap_or_else(|| session.to_string())
     }
 
-    /// 0.6.0 `rebindSession`: the tab's runs go to `session` from now on.
+    /// 0.6.0 `rebindSession`: the tab's runs go to `session` from now on. Rows of the old server go
+    /// away: edits and deletes in them would reach the new one.
     pub fn rebind_session(self: &Arc<Self>, id: u64, session: &str) {
-        self.with_tab(id, |t| t.session = session.to_string());
+        let changed = self.with_tab(id, |t| {
+            if t.session == session {
+                return false;
+            }
+            t.session = session.to_string();
+            t.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            t.running = false;
+            t.clear_results();
+            t.peek = Default::default();
+            true
+        });
+        if changed == Some(true) {
+            grid::set_rows::<&str>(id, &[], 0);
+        }
         self.refresh();
+    }
+
+    /// Loads another script into tab `id`; the builder's cards follow it.
+    fn load_script(self: &Arc<Self>, id: u64, script: &str) {
+        editor::set_text(id, script);
+        let builder = self.with_tab(id, |t| {
+            t.can_builder = is_aggregate(script);
+            t.builder_mode &= t.can_builder;
+            t.builder_mode
+        });
+        if builder == Some(true) {
+            self.builder_sync_from_script(id);
+        }
     }
 
     fn set_mode(self: &Arc<Self>, mode: &str) {
@@ -812,13 +884,14 @@ impl QueryTabs {
 
     fn set_view(self: &Arc<Self>, v: &str) {
         let Some(view) = View::parse(v) else { return };
-        let mut need_explain = false;
+        let mut need_explain = None;
         self.with_active(|t| {
             t.view = view;
-            need_explain = view == View::Explain && t.explain.summary.is_none() && !t.explain.loading && t.explain.hint.is_some();
+            let wanted = view == View::Explain && t.explain.summary.is_none() && !t.explain.loading && t.explain.hint.is_some();
+            need_explain = wanted.then_some(t.id);
         });
-        if need_explain {
-            self.start_explain();
+        if let Some(id) = need_explain {
+            self.start_explain(id);
         }
     }
 
@@ -932,7 +1005,7 @@ impl QueryTabs {
                     st.replace_with.take()
                 };
                 if let Some((id, script)) = r {
-                    editor::set_text(id, &script);
+                    self.load_script(id, &script);
                 }
             }
             "save" => return self.submit_save(input.trim()),
@@ -1025,7 +1098,8 @@ impl QueryTabs {
         g.set_session_color(info.as_ref().and_then(|i| parse_color(&i.color)).unwrap_or_default());
         g.set_read_only(info.as_ref().is_some_and(|i| i.read_only));
         g.set_session_live(info.as_ref().is_some_and(|i| i.live));
-        g.set_db_label(pick_db(nav_db, || t.db.clone()).into());
+        let db = pick_db(nav_db, || t.db.clone());
+        g.set_db_label(db.as_str().into());
         g.set_running(t.running);
         g.set_loading(t.page_loading.is_some() || t.preview_loading);
         g.set_has_selection(t.has_selection);
@@ -1042,7 +1116,7 @@ impl QueryTabs {
         };
         g.set_display(display.into());
         g.set_value_text(t.result.value_text.as_str().into());
-        g.set_error(to_msg(&t.error));
+        g.set_error(to_msg(if t.preview_error.is_some() || t.preview.is_some() { &t.preview_error } else { &t.error }));
         g.set_capped(t.result.capped);
         g.set_reshaped(t.result.reshaped);
         // The cap that applied to this run: the rows it kept, and why it stopped.
@@ -1085,8 +1159,8 @@ impl QueryTabs {
             g.set_eff_returned(b.into());
             g.set_eff_pct(c.into());
             g.set_flow(ModelRc::new(VecModel::from(explain::flow(s))));
-            let pipeline: Option<Vec<String>> = (ex.hint.as_ref().is_some_and(|h| h.cursor_kind == "agg")).then(|| t.builder.enabled_names());
-            let (advice, can_move) = explain::advice(s, pipeline.as_deref(), suggestion.is_some());
+            let can_move = ex.hint.as_ref().is_some_and(|h| h.cursor_kind == "agg" && explain::match_can_move(&h.query));
+            let advice = explain::advice(s, can_move, suggestion.is_some());
             g.set_advice(ModelRc::new(VecModel::from(advice)));
             g.set_advice_move(can_move && t.can_builder);
             g.set_suggestion(suggestion.map(|s| s.snippet).unwrap_or_default().into());
@@ -1100,7 +1174,7 @@ impl QueryTabs {
             }
             g.set_raw_explain(ex.raw.as_str().into());
         }
-        self.push_builder(ui, t);
+        self.push_builder(ui, t, &db);
     }
 }
 

@@ -32,15 +32,25 @@ pub fn node_name(n: &QueryNode) -> &str {
     }
 }
 
+/// An unused id. Random, so two windows adding queries at the same time do not pick the same one.
+fn fresh_id(nodes: &[QueryNode]) -> u32 {
+    let random = || {
+        let mut b = [0; 4];
+        getrandom::fill(&mut b).ok()?;
+        Some(u32::from_le_bytes(b) % (1 << 30) + (1 << 16))
+    };
+    (0..8).find_map(|_| random().filter(|id| nodes.iter().all(|n| node_id(n) != *id))).unwrap_or_else(|| next_id(&tree_nodes(nodes)))
+}
+
 /// Adds a saved query; returns its id.
 pub fn add_query(nodes: &mut Vec<QueryNode>, name: &str, statement: &str, db: Option<String>, parent_id: Option<u32>, now_ms: i64) -> u32 {
-    let id = next_id(&tree_nodes(nodes));
+    let id = fresh_id(nodes);
     nodes.push(QueryNode::Query { id, parent_id, name: name.into(), statement: statement.into(), db, updated_at: now_ms });
     id
 }
 
 pub fn add_folder(nodes: &mut Vec<QueryNode>, name: &str, parent_id: Option<u32>) -> u32 {
-    let id = next_id(&tree_nodes(nodes));
+    let id = fresh_id(nodes);
     nodes.push(QueryNode::Folder { id, parent_id, name: name.into() });
     id
 }
@@ -128,7 +138,7 @@ mod tests {
         let mut nodes = Vec::new();
         let f = add_folder(&mut nodes, "Reports", None);
         let q = add_query(&mut nodes, "Top", "db.a.find()", Some("shop".into()), Some(f), 1);
-        assert_eq!((f, q), (1, 2));
+        assert!(f != q && f > 0 && q > 0);
         assert!(overwrite(&mut nodes, q, "db.b.find()", None, 2));
         assert!(!overwrite(&mut nodes, f, "x", None, 3), "a folder is not a query");
         assert!(matches!(&nodes[1], QueryNode::Query { statement, db: None, updated_at: 2, .. } if statement == "db.b.find()"));

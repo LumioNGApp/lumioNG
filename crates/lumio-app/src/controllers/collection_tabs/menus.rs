@@ -11,7 +11,7 @@ use lumio_domain::grid::SortKey;
 use slint::ComponentHandle;
 
 use crate::bridge::lock;
-use crate::controllers::collection_edit::edit_seed;
+use crate::controllers::collection_edit::cell_seed;
 use crate::controllers::collection_toolbar::{self as tb, HISTORY_KEY};
 use crate::controllers::docs::bulk::BulkMode;
 use crate::controllers::grid_bridge::{self as gb, View};
@@ -47,11 +47,12 @@ impl CollectionTabs {
         let selected = gb::target_docs(id, view).len().max(1);
         let has_path = path.is_some();
         let doc = gb::doc(id, row);
-        let editable = path.as_deref().is_some_and(|p| edit_seed(p, doc.as_ref().and_then(|d| get_by_path(d, p))).is_some());
+        let editable = path.as_deref().is_some_and(|p| doc.as_ref().and_then(|d| cell_seed(d, p)).is_some());
         let followable = path.as_deref().is_some_and(|p| followable_value(p, doc.as_ref().and_then(|d| get_by_path(d, p))).is_some());
         let can_undo = undo::get().is_some_and(|u| !u.is_empty());
         let linked = self.links.get().is_some();
-        let has_id = doc.as_ref().and_then(id_json).is_some();
+        let doc_id = doc.as_ref().and_then(id_json);
+        let has_id = doc_id.is_some();
         let n = selected.to_string();
         // 0.6.0 `collectionMenu` items with its Copy / Export / Update / Delete submenus, in sections:
         // quick look / cell filters · open · edit · copy / export / update · delete last.
@@ -114,7 +115,7 @@ impl CollectionTabs {
         }
         crate::controllers::grid_menu::gate_writes(&mut rows, self.tab_read_only(id));
         let cell = path.as_deref().zip(doc.as_ref()).and_then(|(p, d)| get_by_path(d, p).cloned());
-        self.show_menu(MenuCtx { tab: id, view, row: Some(row), path, cell }, rows, x, y);
+        self.show_menu(MenuCtx { tab: id, view, row: Some(row), doc_id, path, cell }, rows, x, y);
     }
 
     pub(super) fn open_header_menu(&self, id: u64, path: String, x: f32, y: f32) {
@@ -146,12 +147,14 @@ impl CollectionTabs {
         rows.push(menu_heading(Msg::default()));
         rows.push(menu_row(msg("col_menu_exists", &[]), "col_exists", true));
         rows.push(menu_row(msg("col_menu_not_exists", &[]), "col_not_exists", true));
-        self.show_menu(MenuCtx { tab: id, view: View::Table, row: None, path: Some(path), cell: None }, rows, x, y);
+        self.show_menu(MenuCtx { tab: id, view: View::Table, row: None, doc_id: None, path: Some(path), cell: None }, rows, x, y);
     }
 
     pub(super) fn menu_action(self: &Arc<Self>, action: &str) {
-        let Some(ctx) = lock(&self.st).menu.clone() else { return };
+        let Some(mut ctx) = lock(&self.st).menu.clone() else { return };
         let id = ctx.tab;
+        // A page that arrived while the menu was open put another document on this row.
+        ctx.row = ctx.row.filter(|&r| gb::doc(id, r).as_ref().and_then(id_json) == ctx.doc_id);
         let path = ctx.path.clone().unwrap_or_default();
         let indexed = |prefix: &str| action.strip_prefix(prefix).and_then(|n| n.parse::<usize>().ok());
         if let Some(i) = indexed("hist:") {
@@ -290,7 +293,7 @@ impl CollectionTabs {
             menu_row(msg("cmd_reset_layout", &[]), "reset_layout", true),
         ];
         crate::controllers::grid_menu::gate_writes(&mut rows, self.tab_read_only(id));
-        self.show_menu(MenuCtx { tab: id, view: View::Table, row: None, path: None, cell: None }, rows, x, y);
+        self.show_menu(MenuCtx { tab: id, view: View::Table, row: None, doc_id: None, path: None, cell: None }, rows, x, y);
     }
 
     /// The tab's session refuses writes.

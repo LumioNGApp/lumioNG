@@ -1,23 +1,25 @@
-//! Pipeline builder of a query tab (port of `pipelineTree.svelte.ts`): the `aggregate([...])` stages
-//! as cards, synced with the script both ways (regenerated after every card edit; switching to
-//! Builder re-parses a changed script).
+//! Pipeline builder of a query tab: the `aggregate([...])` stages as cards, synced with the script
+//! both ways (regenerated after every card edit; switching to Builder re-parses a changed script).
+//! Disabled stages stay in the script as `// off:` lines.
 //!
-//! Every card shows its document count (pipeline through it + `$count`, debounced, recounted from
-//! the first changed stage on, never past `$out` / `$merge`) and its warnings. The selected card
-//! has a form (`builder_forms`) whose field inputs suggest the previous stage's output fields; a form
-//! that does not build a valid body yet stays a draft. Cards share one clipboard across tabs.
-//! Selecting a card previews the pipeline up to it. The `QueryTabs` side lives in `builder/ui.rs`.
+//! Selection, drafts and counts belong to stage ids. An edit is kept as typed ([`Draft`]) and reaches
+//! the stage only when it builds a complete body. The `QueryTabs` side lives in `builder/ui.rs`.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
+use lumio_domain::chip_text::{literal_json, literal_text, quoted_text, split_list};
 use lumio_domain::doc::Doc;
 use lumio_domain::field_info::{field_infos, indexed_leading_fields, FieldInfo};
 use lumio_domain::filter_chips::{Chip, ChipOp};
-use lumio_domain::pipeline_stages::{default_stage_body, new_stage_id, parse_pipeline_from_script, stages_to_script, StageEntry};
+use lumio_domain::mongosh_literal::parse_mongosh_value;
+use lumio_domain::pipeline_stages::{
+    default_stage_body, is_default_stage_body, is_incomplete_stage, new_stage_id, parse_pipeline_from_script, stages_to_script, PipelineTarget, StageEntry,
+};
 use lumio_domain::schema::{infer_schema, merge_columns};
 use lumio_domain::stage_forms::match_form::{build_match, parse_match, summarize_match};
-use lumio_domain::stage_forms::{build_stage_form, expand_template, next_steps, parse_stage_form, stage_warnings, summarize_stage_form, StageForm, Step, TemplateId, STAGE_CATEGORIES};
+use lumio_domain::stage_forms::{build_stage_form, expand_template, movable_match, next_steps, parse_stage_form, stage_warnings, summarize_stage_form, StageForm, Step, TemplateId, STAGE_CATEGORIES};
+use lumio_domain::stage_forms::project::ProjectMode;
 use serde_json::Value;
 
 use super::builder_forms as forms;
@@ -30,8 +32,8 @@ use crate::{AppWindow, FormRow, MatchChipRow, QueryUi, StageRow, TplQuestion};
 mod ui;
 
 const PREVIEW_SAMPLE_SIZE: i64 = 20;
-/// Debounce of counts after an edit (0.6.0 `PREVIEW_DEBOUNCE_MS`).
-const COUNT_DEBOUNCE_MS: u64 = 450;
+/// Debounce of counts and previews after an edit (0.6.0 `PREVIEW_DEBOUNCE_MS`).
+const EDIT_DEBOUNCE_MS: u64 = 450;
 /// Upper bound of one card count (0.6.0 `COUNT_TIMEOUT_MS`).
 const COUNT_TIMEOUT_MS: u64 = 5000;
 const WRITE_STAGES: &[&str] = &["$out", "$merge"];
@@ -78,26 +80,100 @@ pub enum Count {
     Error,
 }
 
+/// One condition of the `$match` form, as typed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MatchRow {
+    pub field: String,
+    pub op: ChipOp,
+    pub value: String,
+}
+
+fn is_text_op(op: ChipOp) -> bool {
+    matches!(op, ChipOp::Contains | ChipOp::StartsWith)
+}
+
+impl MatchRow {
+    fn of(c: &Chip) -> MatchRow {
+        let value = match c.op {
+            // A list item with a comma (or quotes) of its own is quoted.
+            ChipOp::In => {
+                let plain = |t: &String| split_list(t) == [t.as_str()] && (!t.starts_with(['"', '{', '[']) || serde_json::from_str::<Value>(t).is_ok());
+                c.values.iter().map(|v| Some(literal_text(v)).filter(plain).unwrap_or_else(|| v.clone())).collect::<Vec<_>>().join(", ")
+            }
+            op if is_text_op(op) => c.values.first().map(|v| serde_json::from_str(v).unwrap_or_else(|_| v.clone())).unwrap_or_default(),
+            _ => c.values.first().map(|v| literal_text(v)).unwrap_or_default(),
+        };
+        MatchRow { field: c.field.clone(), op: c.op, value }
+    }
+
+    /// The row after an edit. A string is quoted for some operators and typed bare for text ones.
+    pub fn edited(&self, field: &str, op: ChipOp, value: &str) -> MatchRow {
+        let listed = |op| matches!(op, ChipOp::In | ChipOp::Exists | ChipOp::NotExists);
+        let value = match (is_text_op(self.op), is_text_op(op)) {
+            (false, true) if !listed(self.op) => quoted_text(value.trim()).unwrap_or_else(|| value.to_string()),
+            (true, false) if !listed(op) && !value.is_empty() => literal_text(&Value::from(value).to_string()),
+            _ => value.to_string(),
+        };
+        MatchRow { field: field.to_string(), op, value }
+    }
+
+    /// The condition, `None` while its field or value is empty (an empty string is typed `""`).
+    fn chip(&self, now: i64) -> Option<Chip> {
+        let field = self.field.trim();
+        let blank = self.value.trim().is_empty();
+        let values = match self.op {
+            ChipOp::Exists | ChipOp::NotExists => Vec::new(),
+            _ if blank => return None,
+            ChipOp::In => split_list(&self.value).iter().map(|v| literal_json(v, now)).collect(),
+            op if is_text_op(op) => vec![Value::from(self.value.as_str()).to_string()],
+            _ => vec![literal_json(&self.value, now)],
+        };
+        (!field.is_empty() && !field.starts_with('$')).then(|| Chip::new(field, self.op, values))
+    }
+}
+
+/// An edit of a stage exactly as typed, so what is on screen never jumps while it is edited.
+#[derive(Debug, Clone, PartialEq)]
+enum Edit {
+    Json(String),
+    /// The single input of a number / text form.
+    Field(String),
+    Form(StageForm),
+    Match(Vec<MatchRow>),
+}
+
+#[derive(Debug, Clone, PartialEq)]
+struct Draft {
+    edit: Edit,
+    /// Not complete yet: the stage (and the script) still hold the last complete body.
+    pending: bool,
+}
+
 #[derive(Debug, Default)]
 pub struct Builder {
     pub stages: Vec<StageEntry>,
-    pub coll: String,
+    pub target: PipelineTarget,
     pub parse_error: bool,
     /// Disabled stages dropped by the last re-parse (banner).
     pub discarded: usize,
     last_synced: Option<String>,
     self_generated: Option<String>,
-    pub selected: Option<usize>,
+    /// Stage id of the selected card.
+    selected: Option<String>,
     /// Stage ids shown as JSON although they have a form.
     json_view: HashSet<String>,
-    /// Stage id → JSON text being typed that does not parse yet.
-    drafts: HashMap<String, String>,
-    /// Stage id → form model being edited that does not build a valid body yet.
-    form_drafts: HashMap<String, StageForm>,
-    preview_seq: u64,
+    /// Stage id → its edit.
+    drafts: HashMap<String, Draft>,
+    /// (stage id, operator) → the body it had before its operator was changed.
+    replaced: HashMap<(String, String), Value>,
+    pub(super) preview_seq: u64,
+    pub(super) preview_task: Option<tokio::task::AbortHandle>,
     /// Stage id → document count.
     pub counts: HashMap<String, Count>,
     count_seq: u64,
+    count_task: Option<tokio::task::AbortHandle>,
+    /// `(session, database)` the counts, samples and index lists were read from.
+    read_from: (String, String),
     /// Collection → indexed leading fields (+ `_id`); `None` while loading.
     indexes: HashMap<String, Option<Vec<String>>>,
     /// Stage id (or `"__source"`) → sampled output, feeding the field suggestions.
@@ -112,21 +188,32 @@ pub struct Builder {
     pub copied: bool,
 }
 
-/// Chip value text for the form: a JSON string shows without its quotes.
-fn value_text(json: &str) -> String {
-    match serde_json::from_str::<Value>(json) {
-        Ok(Value::String(s)) => s,
-        _ => json.to_string(),
-    }
+/// Typed JSON, or the mongosh form of it (unquoted keys, `ObjectId("…")`).
+fn parse_typed(text: &str, now: i64) -> Option<Value> {
+    let t = text.trim();
+    serde_json::from_str(t).ok().or_else(|| parse_mongosh_value(t, 0, now).filter(|p| p.end == t.len()).map(|p| p.value))
 }
 
-/// Typed value → JSON text: valid JSON other than a bare word stays, anything else is a string.
-fn value_json(text: &str) -> String {
-    let t = text.trim();
-    match serde_json::from_str::<Value>(t) {
-        Ok(v) if !t.is_empty() => v.to_string(),
-        _ => Value::from(t).to_string(),
+/// The body a form builds, `None` while it is incomplete: a blank or repeated name, half-typed JSON.
+fn form_body(name: &str, form: &StageForm, now: i64) -> Option<Value> {
+    let mut form = form.clone();
+    if let StageForm::Project(p) | StageForm::AddFields(p) = &mut form {
+        for e in p.iter_mut().filter(|e| e.mode == ProjectMode::Expr) {
+            let text = e.value.clone().unwrap_or_default();
+            match parse_typed(&text, now) {
+                Some(v) => e.value = Some(v.to_string()),
+                None if text.trim().is_empty() || text.trim_start().starts_with(['{', '[', '"', '\'']) => return None,
+                None => {}
+            }
+        }
     }
+    if forms::has_blank_name(&form) {
+        return None;
+    }
+    let body = build_stage_form(&form);
+    // Rows with equal names collapse into one key: not what the form shows.
+    let back = parse_stage_form(name, &body)?;
+    (forms::rows(&back).1.len() == forms::rows(&form).1.len()).then_some(body)
 }
 
 fn summary_of(s: &StageEntry, form: Option<&StageForm>, now: i64) -> String {
@@ -170,34 +257,88 @@ fn first_change(a: &[StageEntry], b: &[StageEntry]) -> Option<usize> {
 }
 
 impl Builder {
+    #[cfg(test)]
     pub fn enabled_names(&self) -> Vec<String> {
         self.stages.iter().filter(|s| s.enabled).map(|s| s.name.clone()).collect()
     }
 
+    /// Index of the selected card.
+    pub fn selected(&self) -> Option<usize> {
+        let id = self.selected.as_ref()?;
+        self.stages.iter().position(|s| &s.id == id)
+    }
+
+    pub fn select(&mut self, i: Option<usize>) {
+        self.selected = i.and_then(|i| self.stages.get(i)).map(|s| s.id.clone());
+    }
+
+    /// The namespace the shown pipeline reads, for the bar.
+    pub fn namespace(&self) -> String {
+        match &self.target.db {
+            Some(db) => format!("{db}.{}", self.target.coll),
+            None => self.target.coll.clone(),
+        }
+    }
+
+    /// Forgets everything of a stage whose body was replaced.
+    fn drop_draft(&mut self, i: usize) {
+        if let Some(s) = self.stages.get(i) {
+            self.drafts.remove(&s.id);
+        }
+    }
+
+    /// The cards were read from `script` or wrote it.
+    pub fn is_synced_with(&self, script: &str) -> bool {
+        [&self.self_generated, &self.last_synced].into_iter().any(|t| t.as_deref() == Some(script))
+    }
+
     /// Re-parses `script` unless it is what the builder wrote last or did not change.
-    pub fn sync(&mut self, script: &str, now: i64) {
-        if self.self_generated.as_deref() == Some(script) || self.last_synced.as_deref() == Some(script) {
+    pub fn sync(&mut self, script: &str) {
+        if self.self_generated.as_deref() == Some(script) {
+            // The stages are still the ones this text was written from.
+            self.parse_error = false;
+            self.last_synced = self.self_generated.clone();
+            return;
+        }
+        if self.last_synced.as_deref() == Some(script) {
             return;
         }
         self.last_synced = Some(script.to_string());
-        match parse_pipeline_from_script(script, now) {
-            None => self.parse_error = true,
-            Some(p) => {
-                self.parse_error = false;
-                self.discarded = self.stages.iter().filter(|s| !s.enabled).count();
-                self.coll = p.coll;
-                self.stages = p.stages;
-                self.drafts.clear();
-                self.form_drafts.clear();
-                self.selected = None;
+        let Some(mut p) = parse_pipeline_from_script(script) else {
+            self.parse_error = true;
+            return;
+        };
+        self.parse_error = false;
+        self.self_generated = None;
+        let off = |stages: &[StageEntry]| stages.iter().filter(|s| !s.enabled).count();
+        self.discarded = off(&self.stages).saturating_sub(off(&p.stages));
+        if self.target != p.target {
+            self.counts.clear();
+            self.outputs.clear();
+            self.fields_at = None;
+        } else {
+            // Unchanged leading stages keep their cards (selection, count, draft).
+            for (new, old) in p.stages.iter_mut().zip(&self.stages) {
+                if (&new.name, &new.body, new.enabled) != (&old.name, &old.body, old.enabled) {
+                    break;
+                }
+                new.id = old.id.clone();
             }
+        }
+        self.target = p.target;
+        self.stages = p.stages;
+        let live: HashSet<&String> = self.stages.iter().map(|s| &s.id).collect();
+        self.drafts.retain(|id, _| live.contains(id));
+        self.replaced.clear();
+        if self.selected().is_none() {
+            self.selected = None;
         }
     }
 
     /// The script for the current stages (remembered so the next sync keeps the cards).
     pub fn regenerate(&mut self) -> String {
         self.copied = false;
-        let text = stages_to_script(&self.coll, &self.stages);
+        let text = stages_to_script(&self.target, &self.stages);
         self.self_generated = Some(text.clone());
         self.last_synced = Some(text.clone());
         text
@@ -205,23 +346,25 @@ impl Builder {
 
     /// Adds a stage after the selected card (at the end without one) and selects it (0.6.0 `add`).
     pub fn add(&mut self, name: &str) {
-        let at = self.selected.map_or(self.stages.len(), |i| (i + 1).min(self.stages.len()));
+        let at = self.selected().map_or(self.stages.len(), |i| i + 1);
         self.stages.insert(at, StageEntry { id: new_stage_id(), name: name.into(), body: default_stage_body(name), enabled: true });
-        self.selected = Some(at);
+        self.select(Some(at));
     }
 
-    /// The stage operator picker of a card: another operator replaces the body with its default
-    /// (0.6.0 `renameStage`). Returns whether the stage changed.
+    /// The stage operator picker of a card: another operator starts from its default body, or from the
+    /// one this card had under it before. Returns whether the stage changed.
     pub fn rename(&mut self, i: usize, name: &str) -> bool {
         let Some(s) = self.stages.get_mut(i) else { return false };
         if s.name == name || name.is_empty() {
             return false;
         }
-        s.name = name.to_string();
-        s.body = default_stage_body(name);
         let id = s.id.clone();
-        self.drafts.remove(&id);
-        self.form_drafts.remove(&id);
+        if !is_default_stage_body(&s.name, &s.body) {
+            self.replaced.insert((id.clone(), s.name.clone()), s.body.clone());
+        }
+        s.body = self.replaced.get(&(id, name.to_string())).cloned().unwrap_or_else(|| default_stage_body(name));
+        s.name = name.to_string();
+        self.drop_draft(i);
         true
     }
 
@@ -234,7 +377,7 @@ impl Builder {
     pub fn add_step(&mut self, k: usize) -> bool {
         let Some(step) = self.next_steps().into_iter().nth(k) else { return false };
         self.stages.push(StageEntry { id: new_stage_id(), name: step.stage.name, body: step.stage.body, enabled: true });
-        self.selected = Some(self.stages.len() - 1);
+        self.select(Some(self.stages.len() - 1));
         true
     }
 
@@ -251,9 +394,15 @@ impl Builder {
         }
     }
 
-    /// Every question answered.
+    /// Every question answered, numbers with a whole number ≥ 1.
     pub fn tpl_ready(&self) -> bool {
-        self.tpl.as_ref().is_some_and(|(_, a)| a.iter().all(|v| !v.trim().is_empty()))
+        self.tpl.as_ref().is_some_and(|(i, a)| {
+            template_questions(TEMPLATES[*i]).iter().zip(a).all(|((_, kind), v)| match *kind {
+                "number" => v.trim().parse::<u32>().is_ok_and(|n| n >= 1),
+                "field" => !v.trim().trim_start_matches('$').is_empty(),
+                _ => !v.trim().is_empty(),
+            })
+        })
     }
 
     /// Inserts the answered template at the end (0.6.0 `applyTemplate`). Returns whether stages were added.
@@ -263,7 +412,7 @@ impl Builder {
         }
         let Some((index, answers)) = self.tpl.take() else { return false };
         let id = TEMPLATES[index];
-        let args: Vec<(&str, &str)> = template_questions(id).iter().zip(&answers).map(|((k, _), v)| (*k, v.trim())).collect();
+        let args: Vec<(&str, &str)> = template_questions(id).iter().zip(&answers).map(|((k, kind), v)| (*k, if *kind == "field" { v.trim().trim_start_matches('$') } else { v.trim() })).collect();
         for st in expand_template(id, &args) {
             self.stages.push(StageEntry { id: new_stage_id(), name: st.name, body: st.body, enabled: true });
         }
@@ -287,8 +436,9 @@ impl Builder {
             "delete" | "cut" => {
                 let gone = self.stages.remove(i);
                 self.drafts.remove(&gone.id);
-                self.form_drafts.remove(&gone.id);
-                self.selected = None;
+                if self.selected.as_ref() == Some(&gone.id) {
+                    self.selected = None;
+                }
                 if action == "cut" {
                     *lock(&CLIPBOARD) = Some((gone.name, gone.body));
                 }
@@ -303,6 +453,7 @@ impl Builder {
             }
             "form" => {
                 let id = self.stages[i].id.clone();
+                self.drafts.remove(&id);
                 if !self.json_view.remove(&id) {
                     self.json_view.insert(id);
                 }
@@ -313,63 +464,58 @@ impl Builder {
         true
     }
 
-    /// JSON typed into a card: applied once it parses. Returns whether the stages changed.
-    pub fn body_edited(&mut self, i: usize, text: &str) -> bool {
+    /// Keeps `edit` as typed and applies the body it builds, if any. Returns whether the stages changed.
+    fn apply(&mut self, i: usize, edit: Edit, body: Option<Value>) -> bool {
         let Some(s) = self.stages.get_mut(i) else { return false };
-        self.form_drafts.remove(&s.id);
-        match serde_json::from_str::<Value>(text) {
-            Ok(v) => {
-                self.drafts.remove(&s.id);
-                if s.body == v {
-                    return false;
-                }
-                s.body = v;
+        self.drafts.insert(s.id.clone(), Draft { edit, pending: body.is_none() });
+        match body {
+            Some(b) if b != s.body => {
+                s.body = b;
                 true
             }
-            Err(_) => {
-                self.drafts.insert(s.id.clone(), text.to_string());
-                false
-            }
+            _ => false,
         }
     }
 
-    /// The single field of a number / text stage form. Returns whether the stages changed.
+    fn edit_of(&self, i: usize) -> Option<&Edit> {
+        self.drafts.get(&self.stages.get(i)?.id).map(|d| &d.edit)
+    }
+
+    /// The card holds an edit that is not in the script yet.
+    pub fn is_pending(&self, i: usize) -> bool {
+        self.stages.get(i).and_then(|s| self.drafts.get(&s.id)).is_some_and(|d| d.pending)
+    }
+
+    /// JSON (or mongosh literals) typed into a card: applied once it parses.
+    pub fn body_edited(&mut self, i: usize, text: &str) -> bool {
+        self.apply(i, Edit::Json(text.to_string()), parse_typed(text, now_ms()))
+    }
+
+    /// The single field of a number / text stage form.
     pub fn form_edited(&mut self, i: usize, text: &str) -> bool {
         let Some(s) = self.stages.get(i) else { return false };
+        let t = text.trim();
+        let whole = |min: f64| t.parse::<f64>().ok().filter(|n| n.fract() == 0.0 && *n >= min);
+        let path = Some(forms::typed_path(t)).filter(|t| !t.is_empty() && *t != "$").map(str::to_string);
         let form = match s.name.as_str() {
-            "$limit" | "$skip" => text.trim().parse::<f64>().ok().filter(|n| n.fract() == 0.0 && *n >= 0.0).map(StageForm::LimitSkip),
-            "$sample" => text.trim().parse::<f64>().ok().filter(|n| n.fract() == 0.0 && *n >= 1.0).map(StageForm::Sample),
-            "$count" => Some(text.trim()).filter(|t| !t.is_empty()).map(|t| StageForm::Count(t.to_string())),
-            "$sortByCount" => Some(text.trim()).filter(|t| !t.is_empty()).map(|t| StageForm::SortByCount(t.to_string())),
-            "$replaceRoot" => Some(text.trim()).filter(|t| !t.is_empty()).map(|t| StageForm::ReplaceRoot(t.to_string())),
-            _ => None,
+            "$limit" => whole(1.0).map(StageForm::LimitSkip),
+            "$skip" => whole(0.0).map(StageForm::LimitSkip),
+            "$sample" => whole(1.0).map(StageForm::Sample),
+            "$count" => Some(t).filter(|t| !t.is_empty() && !t.starts_with('$') && !t.contains('.')).map(|t| StageForm::Count(t.to_string())),
+            "$sortByCount" => path.map(StageForm::SortByCount),
+            "$replaceRoot" => path.map(StageForm::ReplaceRoot),
+            _ => return false,
         };
-        let Some(form) = form else { return false };
-        self.apply_form(i, form)
+        self.apply(i, Edit::Field(text.to_string()), form.map(|f| build_stage_form(&f)))
     }
 
-    /// The form model of stage `i`: a draft being edited, else its parsed body.
+    /// The form model of stage `i`: the one being edited, else its parsed body.
     pub fn form_model(&self, i: usize) -> Option<StageForm> {
         let s = self.stages.get(i)?;
-        self.form_drafts.get(&s.id).cloned().or_else(|| parse_stage_form(&s.name, &s.body))
-    }
-
-    /// Writes a form model: its body when it reads back as a form, else kept as a draft
-    /// (0.6.0 StageCard `edit`). Returns whether the stages changed.
-    pub fn apply_form(&mut self, i: usize, form: StageForm) -> bool {
-        let Some(s) = self.stages.get_mut(i) else { return false };
-        let body = build_stage_form(&form);
-        if parse_stage_form(&s.name, &body).is_none() {
-            self.form_drafts.insert(s.id.clone(), form);
-            return false;
+        match self.edit_of(i) {
+            Some(Edit::Form(f)) => Some(f.clone()),
+            _ => parse_stage_form(&s.name, &s.body),
         }
-        self.form_drafts.remove(&s.id);
-        self.drafts.remove(&s.id);
-        if s.body == body {
-            return false;
-        }
-        s.body = body;
-        true
     }
 
     /// Structured form edit on stage `i` (see `builder_forms`).
@@ -378,59 +524,66 @@ impl Builder {
         if forms::kind_of(&form).is_empty() || !f(&mut form) {
             return false;
         }
-        self.apply_form(i, form)
+        let body = form_body(&self.stages[i].name, &form, now_ms());
+        self.apply(i, Edit::Form(form), body)
     }
 
-    /// Chips of `$match` stage `i` (when its form applies).
-    pub fn chips(&self, i: usize) -> Option<Vec<Chip>> {
+    /// Conditions of `$match` stage `i` (when its form applies).
+    pub fn match_rows(&self, i: usize) -> Option<Vec<MatchRow>> {
         let s = self.stages.get(i).filter(|s| s.name == "$match")?;
-        parse_match(&s.body, now_ms(), &off).filter(|c| c.iter().all(|c| FORM_OPS.contains(&c.op)))
-    }
-
-    /// Replaces the chips of `$match` stage `i`.
-    pub fn set_chips(&mut self, i: usize, chips: &[Chip]) -> bool {
-        let body = build_match(chips, now_ms(), &off);
-        match self.stages.get_mut(i) {
-            Some(s) if s.body != body => {
-                s.body = body;
-                true
-            }
-            _ => false,
+        if let Some(Edit::Match(rows)) = self.edit_of(i) {
+            return Some(rows.clone());
         }
+        let chips = parse_match(&s.body, now_ms(), &off).filter(|c| c.iter().all(|c| FORM_OPS.contains(&c.op)))?;
+        Some(chips.iter().map(MatchRow::of).collect())
     }
 
-    /// Explain advice: the first `$match` after a reshaping stage moves in front of it.
+    /// Edits the conditions of `$match` stage `i`.
+    pub fn match_edit(&mut self, i: usize, f: impl FnOnce(&mut Vec<MatchRow>)) -> bool {
+        let Some(mut rows) = self.match_rows(i) else { return false };
+        f(&mut rows);
+        let now = now_ms();
+        let body = rows.iter().map(|r| r.chip(now)).collect::<Option<Vec<Chip>>>().and_then(|chips| {
+            let body = build_match(&chips, now, &off);
+            // Every condition must survive the way back (two that cannot stand together do not).
+            parse_match(&body, now, &off).filter(|back| back.len() == chips.len()).map(|_| body)
+        });
+        self.apply(i, Edit::Match(rows), body)
+    }
+
+    /// Explain advice: the `$match` moves as early as it can without changing the result.
     pub fn move_match_first(&mut self) -> bool {
-        const RESHAPING: &[&str] = &["$group", "$project", "$unwind", "$addFields", "$set", "$lookup", "$replaceRoot"];
-        let Some(reshape) = self.stages.iter().position(|s| RESHAPING.contains(&s.name.as_str())) else { return false };
-        let Some(m) = self.stages.iter().enumerate().position(|(i, s)| i > reshape && s.name == "$match") else { return false };
-        let stage = self.stages.remove(m);
-        self.stages.insert(reshape, stage);
+        let Some((from, to)) = movable_match(&self.stages) else { return false };
+        let stage = self.stages.remove(from);
+        self.stages.insert(to, stage);
         true
     }
 
-    /// Enabled stages up to and including `i` (`None` = nothing), `None` overall when it reaches a write stage.
+    /// Enabled stages up to and including `i` (`None` = nothing), `None` overall when it reaches a write
+    /// stage or one with blanks to fill in.
     fn prefix_json(&self, through: Option<usize>) -> Option<(String, usize)> {
         let prefix: Vec<&StageEntry> = match through {
             Some(i) => self.stages.iter().take(i + 1).filter(|s| s.enabled).collect(),
             None => Vec::new(),
         };
-        if prefix.iter().any(|s| WRITE_STAGES.contains(&s.name.as_str())) {
+        if prefix.iter().any(|s| WRITE_STAGES.contains(&s.name.as_str()) || is_incomplete_stage(&s.name, &s.body)) {
             return None;
         }
         Some((Value::Array(prefix.iter().map(|s| stage_doc(s)).collect()).to_string(), prefix.len()))
     }
 
-    /// Enabled stages up to and including `i` as a pipeline, `None` when it reaches a write stage.
+    /// Enabled stages up to and including `i` as a pipeline (see `prefix_json`).
     pub fn preview_pipeline(&self, i: usize) -> Option<(String, usize, usize)> {
         let (p, n) = self.prefix_json(Some(i))?;
         Some((p, n, self.stages.iter().filter(|s| s.enabled).count()))
     }
 
-    /// Marks the cards from `from` on as counting and returns the count jobs `(stage id, pipeline)`;
-    /// stages at or after a write stage get no count (0.6.0 `runCounts`).
+    /// Marks the cards from `from` on as counting (and earlier ones whose count is cut short by this)
+    /// and returns the count jobs `(stage id, pipeline)`; stages at or after a write stage get none.
     pub fn begin_counts(&mut self, from: usize) -> (u64, Vec<(String, String)>) {
         self.count_seq += 1;
+        let unfinished = self.stages.iter().position(|s| self.counts.get(&s.id) == Some(&Count::Counting));
+        let from = unfinished.map_or(from, |u| u.min(from));
         let mut jobs = Vec::new();
         let mut blocked = false;
         for i in from..self.stages.len() {
@@ -456,7 +609,7 @@ impl Builder {
 
     /// Collections whose index list the warnings need and that are not loaded / loading yet.
     pub fn missing_indexes(&mut self) -> Vec<String> {
-        let mut wanted = vec![self.coll.clone()];
+        let mut wanted = vec![self.target.coll.clone()];
         for s in self.stages.iter().filter(|s| s.name == "$lookup") {
             if let Some(from) = s.body.get("from").and_then(Value::as_str) {
                 wanted.push(from.to_string());
@@ -503,7 +656,7 @@ impl Builder {
 
     /// Field suggestions from sampled documents entering stage `at` (indexed flags only for the source).
     pub fn set_fields(&mut self, at: usize, docs: &[Doc]) {
-        let indexed: HashSet<String> = if at == 0 { self.indexes.get(&self.coll).cloned().flatten().unwrap_or_default().into_iter().collect() } else { HashSet::new() };
+        let indexed: HashSet<String> = if at == 0 { self.indexes.get(&self.target.coll).cloned().flatten().unwrap_or_default().into_iter().collect() } else { HashSet::new() };
         let schema = infer_schema(docs);
         self.fields = field_infos(&merge_columns(Some(&schema), docs), &indexed);
         self.fields_at = Some(at);
@@ -521,18 +674,28 @@ impl Builder {
             .enumerate()
             .map(|(i, s)| {
                 let model = if s.name == "$match" { None } else { self.form_model(i) };
+                let typed = match self.edit_of(i) {
+                    Some(Edit::Field(t)) => Some(t.clone()),
+                    _ => None,
+                };
                 let (form, form_text) = match (&model, s.name.as_str()) {
-                    (_, "$match") => match self.chips(i) {
-                        Some(_) => ("match", String::new()),
-                        None => ("", String::new()),
-                    },
-                    (Some(StageForm::LimitSkip(n)) | Some(StageForm::Sample(n)), _) => ("number", format!("{n}")),
-                    (Some(StageForm::Count(t)) | Some(StageForm::SortByCount(t)) | Some(StageForm::ReplaceRoot(t)), _) => ("text", t.clone()),
+                    (_, "$match") => (if self.match_rows(i).is_some() { "match" } else { "" }, String::new()),
+                    (Some(StageForm::LimitSkip(n)) | Some(StageForm::Sample(n)), _) => ("number", typed.unwrap_or_else(|| format!("{n}"))),
+                    (Some(StageForm::Count(t)) | Some(StageForm::SortByCount(t)) | Some(StageForm::ReplaceRoot(t)), _) => ("text", typed.unwrap_or_else(|| t.clone())),
                     (Some(f), _) => (forms::kind_of(f), String::new()),
                     (None, _) => ("", String::new()),
                 };
-                let draft = self.drafts.get(&s.id);
-                let body = draft.cloned().unwrap_or_else(|| serde_json::to_string_pretty(&s.body).unwrap_or_default());
+                let body = match self.edit_of(i) {
+                    Some(Edit::Json(t)) => t.clone(),
+                    _ => serde_json::to_string_pretty(&s.body).unwrap_or_default(),
+                };
+                let show_form = !form.is_empty() && !self.json_view.contains(&s.id);
+                let hint = match (self.is_pending(i), self.edit_of(i)) {
+                    (true, Some(Edit::Json(_))) => msg("builder_invalid_json", &[]),
+                    (true, _) => msg("builder_not_applied", &[]),
+                    _ if is_incomplete_stage(&s.name, &s.body) => msg("builder_fill_in", &[]),
+                    _ => Default::default(),
+                };
                 let warning = warnings.iter().find(|w| w.index == i).map(|w| warning_key(w.key)).filter(|k| !k.is_empty());
                 let count = match self.counts.get(&s.id) {
                     Some(Count::Counting) => msg("builder_counting", &[]),
@@ -547,10 +710,10 @@ impl Builder {
                     enabled: s.enabled,
                     summary: summary_of(s, model.as_ref(), now).into(),
                     body: body.into(),
-                    invalid: draft.is_some(),
+                    hint,
                     form: form.into(),
                     form_text: form_text.into(),
-                    show_form: !form.is_empty() && !self.json_view.contains(&s.id),
+                    show_form,
                     count,
                     count_error: self.counts.get(&s.id) == Some(&Count::Error),
                     advanced: form.is_empty(),
@@ -585,34 +748,154 @@ mod tests {
 
     // pipelineTree.test.ts (sync / regenerate / edits)
     #[test]
+    fn switching_a_match_operator_converts_the_quotes() {
+        let row = MatchRow { field: "zip".into(), op: ChipOp::Eq, value: "\"100\"".into() };
+        let text = row.edited("zip", ChipOp::Contains, &row.value);
+        assert_eq!(text.value, "100");
+        assert_eq!(text.edited("zip", ChipOp::Eq, "100").value, "\"100\"", "still a string");
+        assert_eq!(row.edited("zip", ChipOp::Ne, "5").value, "5");
+    }
+
+    #[test]
     fn script_and_cards_stay_in_sync() {
         let mut b = Builder::default();
-        b.sync(SCRIPT, 0);
+        b.sync(SCRIPT);
         assert!(!b.parse_error);
-        assert_eq!(b.coll, "orders");
+        assert_eq!(b.target.coll, "orders");
         assert_eq!(b.enabled_names(), ["$match", "$group", "$limit"]);
         let ids: Vec<String> = b.stages.iter().map(|s| s.id.clone()).collect();
         // The script the builder wrote does not re-parse (card ids survive).
         assert!(b.action(2, "toggle"));
         let text = b.regenerate();
-        assert!(!text.contains("$limit"), "a disabled stage leaves the script: {text}");
-        b.sync(&text, 0);
+        assert!(text.contains("// off: {\"$limit\":5}"), "a disabled stage stays as a comment: {text}");
+        b.sync(&text);
         assert_eq!(b.stages.iter().map(|s| s.id.clone()).collect::<Vec<_>>(), ids);
         // A hand-edited script re-parses and reports the dropped disabled stage.
-        b.sync("db.getCollection(\"orders\").aggregate([{ \"$count\": \"n\" }])", 0);
+        b.sync("db.getCollection(\"orders\").aggregate([{ \"$count\": \"n\" }])");
         assert_eq!((b.stages.len(), b.discarded), (1, 1));
-        b.sync("db.orders.find({})", 0);
+        b.sync("db.orders.find({})");
         assert!(b.parse_error, "not an aggregate");
+        // Back to the last displayable text: the cards show again.
+        let text = "db.getCollection(\"orders\").aggregate([{ \"$count\": \"n\" }, { \"$limit\": 3 }])";
+        b.sync(text);
+        assert!(!b.parse_error);
+        let written = b.regenerate();
+        b.sync("db.orders.find({})");
+        b.sync(&written);
+        assert!(!b.parse_error);
+        // An edit further down keeps the untouched cards (and the selection).
+        b.select(Some(0));
+        let id = b.stages[0].id.clone();
+        b.sync(&text.replace("3", "4"));
+        assert_eq!((b.stages[0].id == id, b.selected(), &b.stages[1].body), (true, Some(0), &serde_json::json!(4)));
+        // A text the builder wrote earlier is parsed again once other stages took over.
+        b.sync(&written);
+        assert_eq!(b.stages[1].body, serde_json::json!(3));
+    }
+
+    #[test]
+    fn the_database_hop_and_options_survive_an_edit() {
+        let mut b = Builder::default();
+        b.sync("db.getSiblingDB(\"archive\").o.aggregate([{ $limit: 5 }], { allowDiskUse: true })");
+        assert_eq!(b.namespace(), "archive.o");
+        assert!(b.form_edited(0, "6"));
+        let text = b.regenerate();
+        assert!(text.contains("getSiblingDB(\"archive\")") && text.contains("allowDiskUse: true"), "{text}");
+    }
+
+    #[test]
+    fn match_conditions_keep_types_and_wait_until_complete() {
+        let mut b = Builder::default();
+        b.sync("db.o.aggregate([{ $match: { zip: \"100\", city: { $in: [\"Hanoi, VN\", \"x\", 5] } } }])");
+        let body = b.stages[0].body.clone();
+        let rows = b.match_rows(0).unwrap();
+        assert_eq!((rows[0].value.as_str(), rows[1].value.as_str()), ("\"100\"", "\"Hanoi, VN\", x, 5"));
+        // Editing another part of the condition does not retype its value.
+        assert!(b.match_edit(0, |r| r[0].op = ChipOp::Ne));
+        assert_eq!(b.stages[0].body["zip"], serde_json::json!({ "$ne": "100" }));
+        assert_eq!(b.stages[0].body["city"], body["city"]);
+        // A new condition reaches the script when it is complete; the list keeps its trailing comma.
+        let before = b.stages[0].body.clone();
+        assert!(!b.match_edit(0, |r| r.push(MatchRow { field: String::new(), op: ChipOp::Eq, value: String::new() })));
+        assert!(!b.match_edit(0, |r| r[2].field = "n".into()));
+        assert_eq!((b.stages[0].body == before, b.rows(0)[0].hint.key.as_str()), (true, "builder_not_applied"));
+        assert!(b.match_edit(0, |r| r[2].value = "7".into()));
+        assert_eq!((&b.stages[0].body["n"], b.rows(0)[0].hint.key.as_str()), (&serde_json::json!(7), ""));
+        assert!(!b.match_edit(0, |r| r[1].value.push(',')));
+        assert_eq!(b.match_rows(0).unwrap()[1].value, "\"Hanoi, VN\", x, 5,");
+    }
+
+    // Rows that would collapse into one key are never written; the form keeps showing all of them.
+    #[test]
+    fn equal_names_are_not_written() {
+        let mut b = Builder::default();
+        b.sync("db.o.aggregate([{ $group: { _id: \"$a.id\", total: { $sum: \"$x\" } } }, { $project: { name: 1 } }])");
+        b.struct_edit(0, |f| forms::add(f, "acc"));
+        b.struct_edit(0, |f| forms::edit(f, 2, "a", "y"));
+        assert!(!b.struct_edit(0, |f| forms::edit(f, 2, "c", "total")));
+        assert_eq!((b.is_pending(0), forms::rows(&b.form_model(0).unwrap()).1.len()), (true, 3));
+        assert!(b.struct_edit(0, |f| forms::edit(f, 2, "c", "total_y")));
+        assert!(!b.struct_edit(0, |f| forms::add(f, "by")));
+        assert!(b.struct_edit(0, |f| forms::edit(f, 1, "a", "b.id")));
+        assert_eq!(b.stages[0].body["_id"], serde_json::json!({ "a_id": "$a.id", "b_id": "$b.id" }));
+        b.struct_edit(1, |f| forms::add(f, "proj"));
+        assert!(!b.struct_edit(1, |f| forms::edit(f, 1, "a", "name")));
+        assert!(b.struct_edit(1, |f| forms::edit(f, 1, "a", "name_full")));
+        assert_eq!(b.stages[1].body, serde_json::json!({ "name": 1, "name_full": 1 }));
+        // Half-typed JSON of a computed field is not stored as text.
+        assert!(!b.struct_edit(1, |f| forms::edit(f, 1, "idx", "3")), "compute what?");
+        assert!(!b.struct_edit(1, |f| forms::edit(f, 1, "c", "{ $add: [\"$a\"")));
+        assert!(b.struct_edit(1, |f| forms::edit(f, 1, "c", "{ $add: [\"$a\", 1] }")));
+        assert_eq!(b.stages[1].body["name_full"], serde_json::json!({ "$add": ["$a", 1] }));
+    }
+
+    #[test]
+    fn changing_the_operator_back_restores_the_body() {
+        let mut b = Builder::default();
+        b.sync(SCRIPT);
+        assert!(b.rename(0, "$sort"));
+        assert!(b.rename(0, "$match"));
+        assert_eq!(b.stages[0].body, serde_json::json!({ "status": "shipped" }));
+    }
+
+    #[test]
+    fn the_selection_follows_its_stage() {
+        let mut b = Builder::default();
+        b.sync(SCRIPT);
+        b.select(Some(0));
+        b.action(0, "down");
+        assert_eq!(b.selected(), Some(1));
+        b.action(0, "duplicate");
+        assert_eq!(b.selected(), Some(2));
+        b.action(0, "delete");
+        assert_eq!(b.selected(), Some(1), "deleting another card keeps it");
+        b.action(1, "delete");
+        assert_eq!(b.selected(), None);
+    }
+
+    #[test]
+    fn a_newer_edit_recounts_what_was_still_counting() {
+        let mut b = Builder::default();
+        b.sync(SCRIPT);
+        assert_eq!(b.begin_counts(0).1.len(), 3);
+        b.counts.insert(b.stages[0].id.clone(), Count::Docs(9));
+        assert_eq!(b.begin_counts(2).1.len(), 2, "$group had no answer yet");
+        // Nothing runs past a new $lookup until its names are filled in.
+        b.select(Some(0));
+        b.add("$lookup");
+        assert_eq!(b.rows(0)[1].hint.key, "builder_fill_in");
+        assert!(b.begin_counts(1).1.is_empty());
+        assert_eq!(b.preview_pipeline(1), None);
     }
 
     #[test]
     fn card_actions_forms_and_json() {
         let mut b = Builder::default();
-        b.sync(SCRIPT, 0);
+        b.sync(SCRIPT);
         assert!(b.action(0, "down"));
         assert_eq!(b.stages[1].name, "$match");
-        assert!(b.move_match_first());
-        assert_eq!(b.stages[0].name, "$match");
+        assert!(!b.move_match_first(), "a filter does not move over $group");
+        assert!(b.action(1, "up"));
         assert!(b.action(2, "duplicate"));
         assert_eq!(b.enabled_names(), ["$match", "$group", "$limit", "$limit"]);
         assert!(b.action(3, "delete"));
@@ -623,21 +906,20 @@ mod tests {
         assert_eq!(b.stages[2].body, serde_json::json!(20));
         assert!(!b.form_edited(2, "x"), "not a number: unchanged");
         assert!(!b.form_edited(2, "1.5"), "not a whole number: unchanged");
+        assert_eq!((b.rows(0)[2].form_text.as_str(), b.rows(0)[2].hint.key.as_str()), ("1.5", "builder_not_applied"));
         // $group: a structured form.
         assert_eq!(b.rows(0)[1].form, "group");
         assert!(!b.rows(0)[1].advanced);
         // JSON editing: applied once valid; the draft is kept meanwhile.
         assert!(!b.body_edited(1, "{ \"_id\": "));
-        assert!(b.rows(0)[1].invalid);
-        assert!(b.body_edited(1, "{ \"_id\": \"$d\" }"));
-        assert!(!b.rows(0)[1].invalid);
+        assert_eq!(b.rows(0)[1].hint.key, "builder_invalid_json");
+        assert!(b.body_edited(1, "{ _id: \"$d\" }"), "mongosh syntax is fine");
+        assert_eq!((b.rows(0)[1].hint.key.as_str(), b.rows(0)[1].body.as_str()), ("", "{ _id: \"$d\" }"), "kept as typed");
         assert!(b.body_edited(1, "{ \"_id\": \"$d\", \"x\": { \"$top\": 1 } }"));
         assert!(b.rows(0)[1].advanced, "no form for $top: JSON only");
         // $match form: chips.
         assert_eq!(b.rows(0)[0].form, "match");
-        let mut chips = b.chips(0).unwrap();
-        chips.push(Chip::new("total", ChipOp::Gt, vec!["100".into()]));
-        assert!(b.set_chips(0, &chips));
+        assert!(b.match_edit(0, |r| r.push(MatchRow { field: "total".into(), op: ChipOp::Gt, value: "100".into() })));
         assert_eq!(b.stages[0].body, serde_json::json!({ "status": "shipped", "total": { "$gt": 100 } }));
         assert_eq!(b.rows(0)[0].summary, "status = shipped, total > 100");
         // Form ↔ JSON toggle is view state only.
@@ -649,7 +931,7 @@ mod tests {
     #[test]
     fn structured_form_drafts_until_the_body_is_valid() {
         let mut b = Builder::default();
-        b.sync("db.getCollection(\"o\").aggregate([{ \"$group\": { \"_id\": \"$a\", \"n\": { \"$sum\": 1 } } }])", 0);
+        b.sync("db.getCollection(\"o\").aggregate([{ \"$group\": { \"_id\": \"$a\", \"n\": { \"$sum\": 1 } } }])");
         assert!(!b.struct_edit(0, |f| forms::add(f, "by")), "empty by field: draft only");
         assert_eq!(b.stages[0].body, serde_json::json!({ "_id": "$a", "n": { "$sum": 1 } }));
         assert_eq!(forms::rows(&b.form_model(0).unwrap()).1.len(), 3, "the draft shows its empty row");
@@ -663,7 +945,7 @@ mod tests {
     #[test]
     fn operator_picker_and_next_step_chips() {
         let mut b = Builder::default();
-        b.sync(SCRIPT, 0);
+        b.sync(SCRIPT);
         assert_eq!(b.rows(0)[2].pick, stage_options().iter().position(|o| o.1 == "$limit").unwrap() as i32);
         // Another operator: the body becomes its default; the same operator changes nothing.
         assert!(!b.rename(2, "$limit"));
@@ -676,7 +958,7 @@ mod tests {
         assert!(b.action(2, "toggle"));
         assert_eq!(labels(&b), ["Sort by _id ↓", "Limit 10"], "the disabled $skip is skipped");
         assert!(b.add_step(1));
-        assert_eq!((b.stages.len(), b.stages[3].name.as_str(), b.selected), (4, "$limit", Some(3)));
+        assert_eq!((b.stages.len(), b.stages[3].name.as_str(), b.selected()), (4, "$limit", Some(3)));
         assert!(labels(&b).is_empty(), "nothing after $limit");
         assert!(!b.add_step(0));
         assert_eq!(labels(&Builder::default()), ["Filter ($match)", "Group ($group)"]);
@@ -686,12 +968,12 @@ mod tests {
     fn stage_clipboard_is_shared_between_builders() {
         *lock(&CLIPBOARD) = None;
         let mut a = Builder::default();
-        a.sync(SCRIPT, 0);
+        a.sync(SCRIPT);
         assert!(!a.action(0, "paste"), "pasting with an empty clipboard does nothing");
         assert!(!a.action(0, "copy"), "copy keeps the stages");
         assert_eq!(a.stages.len(), 3);
         let mut b = Builder::default();
-        b.sync("db.getCollection(\"x\").aggregate([{ \"$limit\": 1 }])", 0);
+        b.sync("db.getCollection(\"x\").aggregate([{ \"$limit\": 1 }])");
         assert!(b.action(0, "paste"));
         assert_eq!(b.enabled_names(), ["$limit", "$match"]);
         assert_ne!(b.stages[1].id, a.stages[0].id, "a pasted stage gets a fresh id");
@@ -705,14 +987,14 @@ mod tests {
     #[test]
     fn preview_counts_warnings_and_templates() {
         let mut b = Builder::default();
-        b.sync(SCRIPT, 0);
+        b.sync(SCRIPT);
         let (p, stage, of) = b.preview_pipeline(1).unwrap();
         assert_eq!((stage, of), (2, 3));
         assert!(p.starts_with("[{\"$match\""));
         // Counts: every enabled card from the change on, none from a write stage on.
-        b.selected = Some(2);
+        b.select(Some(2));
         b.add("$out");
-        assert_eq!(b.selected, Some(3), "added after the selected card and selected");
+        assert_eq!(b.selected(), Some(3), "added after the selected card and selected");
         assert_eq!(b.preview_pipeline(3), None);
         assert_eq!(b.stages[3].body, serde_json::json!("REPLACE_WITH_COLLECTION_NAME"));
         let (_, jobs) = b.begin_counts(1);
@@ -726,7 +1008,7 @@ mod tests {
         assert_eq!((rows[2].count.key.as_str(), rows[2].count.arg.as_str()), ("builder_docs_one", "1"));
         assert_eq!(rows[3].warning.key, "builder_warn_writes_disable_preview");
         // Index-based warning: the joined field has no index in the other collection.
-        b.sync("db.getCollection(\"o\").aggregate([{ \"$lookup\": { \"from\": \"users\", \"localField\": \"u\", \"foreignField\": \"email\", \"as\": \"x\" } }])", 0);
+        b.sync("db.getCollection(\"o\").aggregate([{ \"$lookup\": { \"from\": \"users\", \"localField\": \"u\", \"foreignField\": \"email\", \"as\": \"x\" } }])");
         assert_eq!(b.missing_indexes(), ["o", "users"]);
         assert!(b.missing_indexes().is_empty(), "requested once");
         assert_eq!(b.rows(0)[0].warning.key, "", "unknown while loading");
@@ -747,9 +1029,6 @@ mod tests {
         assert_eq!(b.stages[3].body, serde_json::json!(10));
         assert_eq!(b.tpl, None);
         assert!(stage_names().contains(&"$lookup"));
-        assert_eq!(value_json("shipped"), "\"shipped\"");
-        assert_eq!(value_json("100"), "100");
-        assert_eq!(value_text("\"a\""), "a");
     }
 
     // StagePicker.svelte: `<optgroup>` per category, options "name — detail".
@@ -768,7 +1047,7 @@ mod tests {
     #[test]
     fn field_suggestions_come_from_the_previous_stage_output() {
         let mut b = Builder::default();
-        b.sync(SCRIPT, 0);
+        b.sync(SCRIPT);
         assert_eq!(b.input_key(0), "__source");
         assert_eq!(b.input_key(2), b.stages[1].id);
         b.indexes.insert("orders".into(), Some(vec!["status".into(), "_id".into()]));

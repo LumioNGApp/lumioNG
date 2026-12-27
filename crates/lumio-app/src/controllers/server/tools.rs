@@ -11,7 +11,7 @@ use lumio_core::mcp::tools::ExposedSession;
 use lumio_core::mcp::Activity;
 use lumio_core::services::csfle::{DECRYPT_EVENT, DECRYPT_OK_EVENT};
 use lumio_core::services::mcp::{mcp_set_sessions, mcp_start, mcp_stop, McpServer};
-use lumio_core::services::{connection, diagnostics};
+use lumio_core::services::diagnostics;
 use lumio_core::{CoreEvent, Sink};
 use lumio_domain::csfle::decrypt_reason_key;
 use lumio_domain::mcp::{
@@ -346,15 +346,11 @@ impl Tools {
         self.push(&ui);
     }
 
-    /// The open sessions MCP clients may see, with each saved connection's MCP access.
-    async fn exposed(core: lumio_core::Core, live: Vec<crate::controllers::sessions::SessionInfo>) -> Vec<ExposedSession> {
-        let saved = connection::list_connections(core).await.unwrap_or_default();
-        live.into_iter()
+    /// The open sessions MCP clients may see, with each one's MCP access.
+    fn exposed(live: &[crate::controllers::sessions::SessionInfo]) -> Vec<ExposedSession> {
+        live.iter()
             .filter(|s| s.live)
-            .map(|s| {
-                let access = s.conn_id.and_then(|id| saved.iter().find(|c| c.id == id)).map(|c| c.mcp_access.clone()).unwrap_or_else(|| "read".into());
-                ExposedSession { id: s.id, label: s.label, environment: s.environment, read_only: s.read_only, access }
-            })
+            .map(|s| ExposedSession { id: s.id.clone(), label: s.label.clone(), environment: s.environment.clone(), read_only: s.read_only, access: s.mcp_access.clone() })
             .collect()
     }
 
@@ -378,11 +374,10 @@ impl Tools {
                 me.push(&ui);
             });
         });
-        let live = self.live_sessions();
+        let sessions = Tools::exposed(&self.live_sessions());
         let (core, me) = (self.b.core.clone(), self.clone());
         self.b.run(
             async move {
-                let sessions = Tools::exposed(core.clone(), live).await;
                 let n = sessions.len();
                 mcp_set_sessions(sessions, core.state::<McpServer>()).await?;
                 let status = mcp_start(core.clone(), port, token, writes, on_activity, Some(redact), Some(audit_reads), core.state::<McpServer>()).await?;
@@ -424,7 +419,8 @@ impl Tools {
             return;
         }
         let live = self.live_sessions();
-        let key: String = live.iter().map(|s| format!("{}|{}|{}|{};", s.id, s.label, s.environment, s.live)).collect();
+        let sessions = Tools::exposed(&live);
+        let key: String = sessions.iter().map(|s| format!("{}|{}|{}|{}|{};", s.id, s.label, s.environment, s.read_only, s.access)).collect();
         thread_local! { static LAST: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) }; }
         if LAST.with(|l| *l.borrow() == key) {
             return;
@@ -433,7 +429,6 @@ impl Tools {
         let (core, me) = (self.b.core.clone(), self.clone());
         self.b.run(
             async move {
-                let sessions = Tools::exposed(core.clone(), live).await;
                 let n = sessions.len();
                 let _ = mcp_set_sessions(sessions, core.state::<McpServer>()).await;
                 n

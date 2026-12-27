@@ -26,7 +26,7 @@ impl QueryTabs {
         let ready = self.with_tab(id, |t| t.explain.hint.is_some() && !t.explain.dirty && !t.running).unwrap_or(false);
         if ready {
             self.with_tab(id, |t| t.view = View::Explain);
-            self.start_explain();
+            self.start_explain(id);
         } else {
             self.with_tab(id, |t| t.explain.after_run = true);
             self.run(RunKind::All, intended);
@@ -41,8 +41,7 @@ impl QueryTabs {
         }
     }
 
-    pub(super) fn start_explain(self: &Arc<Self>) {
-        let Some(id) = self.active_id() else { return };
+    pub(super) fn start_explain(self: &Arc<Self>, id: u64) {
         let Some((session, hint, gen)) = self.with_tab(id, |t| {
             t.explain.gen += 1;
             (t.session.clone(), t.explain.hint.clone(), t.explain.gen)
@@ -132,7 +131,7 @@ impl QueryTabs {
                 match res {
                     Ok(()) => {
                         me.with_tab(id, |t| t.explain.prev = t.explain.summary.clone());
-                        me.start_explain();
+                        me.start_explain(id);
                     }
                     Err(e) => {
                         me.with_tab(id, |t| t.explain.error = Some(e));

@@ -281,29 +281,29 @@ impl NavState {
         }
     }
 
-    /// Removes the session and its tabs (returned for disposal).
+    /// Removes the session and its tabs (returned for disposal), except its Query tabs: their text may
+    /// exist nowhere else. They run again once their connection is reopened, or on another session.
     pub fn close_session(&mut self, id: &str) -> Vec<WorkTab> {
+        let goes = |t: &WorkTab| t.session == id && !matches!(t.kind, WorkKind::Query { .. });
         let shown_idx = match self.zone {
             Some(Zone::Work(w)) => self.work.iter().position(|t| t.id == w),
             _ => None,
         };
-        let shown_removed = shown_idx.is_some_and(|i| self.work[i].session == id);
+        let shown_removed = shown_idx.is_some_and(|i| goes(&self.work[i]));
         // The first surviving tab at or left of the shown tab's old position.
-        let neighbour = shown_idx.filter(|_| shown_removed).and_then(|i| self.work[..=i].iter().rev().find(|t| t.session != id).map(|t| t.id));
-        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.work).into_iter().partition(|t| t.session == id);
+        let neighbour = shown_idx.filter(|_| shown_removed).and_then(|i| self.work[..=i].iter().rev().find(|t| !goes(t)).map(|t| t.id));
+        let (removed, kept): (Vec<_>, Vec<_>) = std::mem::take(&mut self.work).into_iter().partition(goes);
         self.work = kept;
         self.navs.remove(id);
         self.order.retain(|s| s != id);
         if self.active.as_deref() == Some(id) {
             self.active = self.order.last().cloned();
         }
-        if self.active.is_none() {
-            self.zone = None;
-        } else if shown_removed {
-            self.zone = Some(neighbour.map_or(Zone::Destination, Zone::Work));
-            if let Some(nid) = neighbour {
-                self.active = self.work.iter().find(|t| t.id == nid).map(|t| t.session.clone());
-            }
+        match (shown_removed, neighbour) {
+            (true, Some(n)) => self.activate_work(n),
+            (true, None) => self.zone = self.active.as_ref().map(|_| Zone::Destination),
+            _ if self.active.is_none() && !matches!(self.zone, Some(Zone::Work(_))) => self.zone = None,
+            _ => {}
         }
         removed
     }
@@ -390,8 +390,16 @@ impl NavState {
 
     pub fn activate_work(&mut self, id: WorkId) {
         if let Some(t) = self.work.iter().find(|t| t.id == id) {
-            self.active = Some(t.session.clone());
+            let session = t.session.clone();
             self.zone = Some(Zone::Work(id));
+            self.activate_open(session);
+        }
+    }
+
+    /// Makes `session` the active one, unless it is closed (a Query tab outlives its session).
+    fn activate_open(&mut self, session: String) {
+        if self.navs.contains_key(&session) {
+            self.active = Some(session);
         }
     }
 
@@ -404,8 +412,8 @@ impl NavState {
             let neighbour = idx.checked_sub(1).and_then(|i| self.work.get(i)).or_else(|| self.work.get(idx));
             match neighbour {
                 Some(n) => {
-                    self.active = Some(n.session.clone());
-                    self.zone = Some(Zone::Work(n.id));
+                    let n = n.id;
+                    self.activate_work(n);
                 }
                 None => self.zone = self.active.as_ref().map(|_| Zone::Destination),
             }
@@ -821,17 +829,35 @@ mod tests {
     }
 
     #[test]
-    fn closing_a_session_drops_its_tabs() {
+    fn closing_a_session_drops_its_tabs_but_keeps_its_queries() {
         let mut n = state(&["conn:1", "conn:2"]);
-        n.open_query(Some("conn:1"), None).unwrap();
+        let q = n.open_query(Some("conn:1"), None).unwrap();
+        n.open_watch(Some("conn:1"), Some("db".into()), None, None).unwrap();
         n.open_query(Some("conn:2"), None).unwrap();
         let removed = n.close_session("conn:1");
         assert_eq!(removed.len(), 1);
-        assert_eq!(removed[0].session, "conn:1");
-        assert_eq!(n.work().len(), 1);
-        assert_eq!(n.work()[0].session, "conn:2");
+        assert!(matches!(removed[0].kind, WorkKind::Watch { .. }));
+        assert_eq!(n.work().len(), 2);
+        assert_eq!((n.work()[0].id, n.work()[0].session.as_str()), (q, "conn:1"));
         assert!(n.nav("conn:1").is_none());
         assert_eq!(n.active(), Some("conn:2"));
+        // The kept tab shows without bringing its closed session back.
+        n.activate_work(q);
+        assert_eq!((n.zone(), n.active()), (Some(Zone::Work(q)), Some("conn:2")));
+        // Reopening the connection gives the tab its session back.
+        n.add_session("conn:1");
+        n.activate_work(q);
+        assert_eq!(n.active(), Some("conn:1"));
+    }
+
+    #[test]
+    fn closing_the_last_session_keeps_the_shown_query_on_screen() {
+        let mut n = state(&["conn:1"]);
+        let q = n.open_query(Some("conn:1"), None).unwrap();
+        assert!(n.close_session("conn:1").is_empty());
+        assert_eq!((n.zone(), n.active()), (Some(Zone::Work(q)), None));
+        n.close_work(q);
+        assert_eq!(n.zone(), None);
     }
 
     #[test]
@@ -1063,10 +1089,11 @@ mod tests {
     fn close_session_of_the_shown_work_tab_shows_a_neighbour_else_the_destination() {
         // A(c1) B(c2) C(c1) D(c2): closing c2 while D is shown -> C (left neighbour that survives).
         let mut n = state(&["conn:1", "conn:2"]);
-        let a = n.open_query(Some("conn:1"), None).unwrap();
-        let _b = n.open_query(Some("conn:2"), None).unwrap();
-        let c = n.open_query(Some("conn:1"), None).unwrap();
-        let d = n.open_query(Some("conn:2"), None).unwrap();
+        let watch = |n: &mut NavState, s: &str, db: &str| n.open_watch(Some(s), Some(db.into()), None, None).unwrap().0;
+        let a = watch(&mut n, "conn:1", "a");
+        let _b = watch(&mut n, "conn:2", "b");
+        let c = watch(&mut n, "conn:1", "c");
+        let d = watch(&mut n, "conn:2", "d");
         assert_eq!(n.zone(), Some(Zone::Work(d)));
         n.close_session("conn:2");
         assert_eq!(n.zone(), Some(Zone::Work(c)));
@@ -1075,7 +1102,7 @@ mod tests {
 
         // Nothing at or left of it survives: the destination of the remaining session.
         let mut n = state(&["conn:1", "conn:2"]);
-        n.open_query(Some("conn:1"), None).unwrap();
+        watch(&mut n, "conn:1", "a");
         n.activate_work(n.work()[0].id);
         n.close_session("conn:1");
         assert_eq!(n.zone(), Some(Zone::Destination));

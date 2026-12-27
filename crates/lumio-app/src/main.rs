@@ -65,6 +65,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let window_state = shell::saved_window_state(&prefs, core.path().app_config_dir().ok().as_deref());
     shell::restore_window(&ui, window_state);
 
+    let profilers = core.clone();
     let b = Bridge::new(runtime.handle().clone(), core, ui.as_weak());
     let tabs = CollectionTabs::new(b.clone(), prefs.clone());
     tabs.wire(&ui);
@@ -154,6 +155,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     shell::save_window(&ui, &prefs, window_state);
     prefs.flush();
+    // Profiler levels a Watch tab raised go back before the process ends.
+    let restore = lumio_core::services::profiler::restore_profilers(profilers.state());
+    let _ = runtime.block_on(async { tokio::time::timeout(std::time::Duration::from_secs(3), restore).await });
     if restart {
         shell::relaunch();
     }

@@ -395,13 +395,14 @@ impl Docs {
         };
         self.b.with_ui(|ui| self.push_db(ui));
         for (s, d, c) in jobs {
-            let (core, me, name) = (self.b.core.clone(), self.clone(), c.clone());
+            let (core, me, name, of) = (self.b.core.clone(), self.clone(), c.clone(), (s.clone(), d.clone()));
             self.b.run(async move { stats::coll_stats(s, d, c, core.state::<AppState>()).await }, move |ui, res| {
                 let state = match res.map_err(|e| error_msg(&e)).and_then(|t| parse_coll_stats(&t).map_err(|e| crate::msg::raw(e.to_string()))) {
                     Ok(i) => StatsState::Loaded(Box::new(i)),
                     Err(m) => StatsState::Error(m),
                 };
-                if let Some(s) = lock(&me.db).as_mut() {
+                // Another database may be shown by now.
+                if let Some(s) = lock(&me.db).as_mut().filter(|s| s.session == of.0 && s.db == of.1) {
                     if let Some(c) = s.colls.iter_mut().find(|c| c.0 == name) {
                         c.1 = state;
                     }
@@ -420,7 +421,6 @@ impl Docs {
         }
         if kind == "export" {
             let pre: Vec<(String, String)> = colls.iter().map(|c| (db.clone(), c.clone())).collect();
-            self.close_db();
             self.open_export(&session, &pre);
             return;
         }

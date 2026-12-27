@@ -79,7 +79,7 @@ export global AdminUi {
     in-out property <bool> create-advanced;
     in-out property <bool> create-sparse;
     in-out property <bool> create-ttl-on;
-    in-out property <string> create-ttl: "0";
+    in-out property <string> create-ttl;
     in-out property <string> create-partial;
     in-out property <string> create-collation;
     in property <Msg> create-error;
@@ -98,6 +98,8 @@ export global AdminUi {
     callback add-field();
     callback remove-field(int);
     callback create();
+    // Closes the create form and forgets what was typed.
+    callback create-cancel();
     callback drop(int);
     callback hide(int);
     callback confirm-hide();
@@ -135,9 +137,14 @@ export global AdminUi {
     in property <string> raw-options;
     in-out property <bool> validator-open;
     in-out property <string> validator-text;
-    // 0 off, 1 moderate, 2 strict.
+    // The collection options are loaded: before that the editor would start empty and replace the real validator.
+    in property <bool> options-loaded;
+    // Level / action choices; a stored value LumioNG does not know is listed too, so saving keeps it.
+    in property <[string]> validator-levels: ["off", "moderate", "strict"];
+    in property <[string]> validator-actions: ["error", "warn"];
+    // Index into validator-levels.
     in-out property <int> validator-level: 2;
-    // 0 error, 1 warn.
+    // Index into validator-actions.
     in-out property <int> validator-action;
     in property <Msg> validator-error;
     // "" = not tested yet.

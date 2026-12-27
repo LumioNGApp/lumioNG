@@ -65,10 +65,16 @@ pub fn raw_error_text(e: &AppError) -> String {
     }
 }
 
+/// A save refused because another client changed the document: the next save overwrites it.
+pub const DOCUMENT_CHANGED_KEY: &str = "document_changed_elsewhere";
+
 /// Legacy `errorMessage`: a localized explanation for a recognized driver error, else the
 /// (truncated) raw text.
 pub fn error_msg(e: &AppError) -> Msg {
     let raw_text = raw_error_text(e);
+    if raw_text.contains(lumio_core::services::mutation::DOCUMENT_CHANGED) {
+        return msg("document_changed_elsewhere", &[]);
+    }
     match classify_error(&raw_text) {
         Some(f) => friendly(&f),
         None => raw(truncate_error(&raw_text)),

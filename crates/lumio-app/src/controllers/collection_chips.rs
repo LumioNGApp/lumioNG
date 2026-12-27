@@ -2,7 +2,7 @@
 //! `chipOpLabel.ts`): the add / edit-condition form state, the operator labels, field hints and the
 //! filter-history menu labels. UI-free; `collection_tabs` owns the instances and the window glue.
 
-use lumio_domain::chip_text::{chip_parts, edit_value, value_count_for, value_text_for, ValueCount};
+use lumio_domain::chip_text::{chip_parts, edit_value, list_item, quoted_text, split_list, value_count_for, value_text_for, ValueCount};
 use lumio_domain::field_info::{ChipValueType, FieldInfo};
 use lumio_domain::filter_chips::{chips_from_filter, ops_for_type, Chip, ChipOp};
 use lumio_domain::filter_history::FilterHistoryEntry;
@@ -84,7 +84,7 @@ pub struct ChipEditor {
 impl ChipEditor {
     pub fn new(index: Option<usize>, init: Option<Chip>, off: OffsetFn) -> ChipEditor {
         let slots = init.as_ref().map(|c| c.values.iter().map(|t| Slot { raw: edit_value(t, off), text: Some(t.clone()) }).collect()).unwrap_or_default();
-        let init_list = init.as_ref().filter(|c| c.op == ChipOp::In).map(|c| c.values.iter().map(|t| edit_value(t, off)).collect::<Vec<_>>().join(", ")).unwrap_or_default();
+        let init_list = init.as_ref().filter(|c| c.op == ChipOp::In).map(|c| c.values.iter().map(|t| list_item(&edit_value(t, off))).collect::<Vec<_>>().join(", ")).unwrap_or_default();
         ChipEditor {
             index,
             field: init.as_ref().map(|c| c.field.clone()).unwrap_or_default(),
@@ -176,9 +176,10 @@ impl ChipEditor {
     /// A known value picked: fills the list (appended) or the first slot.
     pub fn pick_known(&mut self, shown: &str) {
         if self.count() == ValueCount::Many {
-            let mut parts: Vec<String> = self.list_raw.split(',').map(|p| p.trim().to_string()).filter(|p| !p.is_empty()).collect();
-            if !parts.iter().any(|p| p == shown) {
-                parts.push(shown.to_string());
+            let mut parts = split_list(&self.list_raw);
+            let item = list_item(shown);
+            if !parts.contains(&item) {
+                parts.push(item);
             }
             self.list_raw = parts.join(", ");
         } else {
@@ -189,6 +190,16 @@ impl ChipEditor {
 
     fn known_text(&self, shown: &str, known: &[String], off: OffsetFn) -> Option<String> {
         self.init.iter().flat_map(|c| c.values.iter()).chain(known.iter()).find(|t| edit_value(t, off) == shown).cloned()
+    }
+
+    /// The value of one list item; quotes keep commas, and make text of anything whose type is not known.
+    fn list_text(&self, item: &str, ty: ChipValueType, known: &[String], off: OffsetFn) -> Option<String> {
+        let quoted = quoted_text(item);
+        let shown = quoted.as_deref().unwrap_or(item);
+        self.known_text(shown, known, off).or_else(|| match &quoted {
+            Some(t) if ty == ChipValueType::Unknown => Some(Value::from(t.as_str()).to_string()),
+            _ => value_text_for(ty, shown, false, off),
+        })
     }
 
     fn slot_text(&self, i: usize, ty: ChipValueType, known: &[String], off: OffsetFn) -> Option<String> {
@@ -218,7 +229,7 @@ impl ChipEditor {
                 let texts: Vec<Option<String>> = if untouched {
                     self.init.as_ref().map(|c| c.values.iter().cloned().map(Some).collect()).unwrap_or_default()
                 } else {
-                    self.list_raw.split(',').map(str::trim).filter(|p| !p.is_empty()).map(|p| self.known_text(p, known, off).or_else(|| value_text_for(ty, p, false, off))).collect()
+                    split_list(&self.list_raw).iter().map(|p| self.list_text(p, ty, known, off)).collect()
                 };
                 if texts.is_empty() || texts.iter().any(Option::is_none) {
                     self.error = Some("chips_invalid_value");
@@ -312,6 +323,16 @@ mod tests {
         assert!(!slow_hint(&f, 200_000, "status"));
     }
 
+    #[test]
+    fn list_values_with_commas_stay_one_value() {
+        let f = fields();
+        let chip = Chip::new("status", ChipOp::In, vec![r#""a, b""#.into(), r#""c""#.into()]);
+        let mut e = ChipEditor::new(Some(0), Some(chip.clone()), &utc);
+        assert_eq!(e.list_raw, r#""a, b", c"#);
+        e.pick_known("d,e");
+        assert_eq!(e.save(&f, &[], &utc).unwrap().values, [r#""a, b""#, r#""c""#, r#""d,e""#]);
+    }
+
     // ChipEditor.test.ts cases.
     #[test]
     fn adding_picks_a_field_then_the_types_first_operator() {
@@ -351,7 +372,7 @@ mod tests {
         let f = fields();
         let init = Chip::new("status", ChipOp::In, vec!["\"a, b\"".into(), "\"c\"".into()]);
         let mut e = ChipEditor::new(Some(0), Some(init.clone()), &utc);
-        assert_eq!(e.list_raw, "a, b, c");
+        assert_eq!(e.list_raw, r#""a, b", c"#);
         assert_eq!(e.save(&f, &[], &utc).unwrap().values, init.values);
         e.set_list("x, y");
         assert_eq!(e.save(&f, &[], &utc).unwrap().values, vec!["\"x\"".to_string(), "\"y\"".to_string()]);

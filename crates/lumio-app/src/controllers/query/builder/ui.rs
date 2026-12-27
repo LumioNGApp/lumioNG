@@ -8,16 +8,40 @@ use lumio_core::services::{index, query};
 use lumio_core::state::AppState;
 use lumio_domain::doc::Doc;
 use lumio_domain::field_info::FieldInfo;
-use lumio_domain::filter_chips::{Chip, ChipOp};
+use lumio_domain::filter_chips::ChipOp;
 use lumio_domain::pipeline_stages::pipeline_to_json;
 use lumio_domain::script_outcome::DisplayMode;
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use crate::bridge::lock;
 use crate::controllers::query::builder_forms as forms;
 use crate::controllers::query::{editor, grid, now_ms, QueryTabs, ResultSnapshot, Tab, Text};
 
 use super::*;
+
+thread_local! {
+    /// The tab and card whose rows the window shows (another one gets fresh inputs).
+    static SHOWN: std::cell::RefCell<(u64, Option<String>)> = const { std::cell::RefCell::new((0, None)) };
+}
+
+/// `rows` in the model on screen, changing only the rows that differ: the inputs of the others (and
+/// the one being typed into) stay. `fresh`: a new model instead.
+fn put_rows<T: Clone + PartialEq + 'static>(shown: ModelRc<T>, rows: Vec<T>, fresh: bool) -> Option<ModelRc<T>> {
+    let Some(model) = shown.as_any().downcast_ref::<VecModel<T>>().filter(|_| !fresh) else {
+        return Some(ModelRc::new(VecModel::from(rows)));
+    };
+    while model.row_count() > rows.len() {
+        model.remove(model.row_count() - 1);
+    }
+    for (i, r) in rows.into_iter().enumerate() {
+        match model.row_data(i) {
+            None => model.push(r),
+            Some(old) if old != r => model.set_row_data(i, r),
+            _ => {}
+        }
+    }
+    None
+}
 
 impl QueryTabs {
     pub(in crate::controllers::query) fn wire_builder(self: &Arc<Self>, ui: &AppWindow) {
@@ -61,17 +85,17 @@ impl QueryTabs {
         g.on_stage_form_edited(move |i, t| me.builder_edit(|b| b.form_edited(i.max(0) as usize, &t)));
         let me = self.clone();
         g.on_form_edit(move |row, field, value| me.builder_edit(|b| {
-            let Some(i) = b.selected else { return false };
+            let Some(i) = b.selected() else { return false };
             b.struct_edit(i, |f| forms::edit(f, row.max(0) as usize, &field, &value))
         }));
         let me = self.clone();
         g.on_form_add(move |what| me.builder_edit(|b| {
-            let Some(i) = b.selected else { return false };
+            let Some(i) = b.selected() else { return false };
             b.struct_edit(i, |f| forms::add(f, &what))
         }));
         let me = self.clone();
         g.on_form_remove(move |row| me.builder_edit(|b| {
-            let Some(i) = b.selected else { return false };
+            let Some(i) = b.selected() else { return false };
             b.struct_edit(i, |f| forms::remove(f, row.max(0) as usize))
         }));
         let me = self.clone();
@@ -98,24 +122,17 @@ impl QueryTabs {
         let me = self.clone();
         g.on_stage_select(move |i| me.stage_select(i.max(0) as usize));
         let me = self.clone();
-        g.on_match_chip_edited(move |i, field, op, value| me.chip_edit(|chips| {
-            let Some(c) = chips.get_mut(i.max(0) as usize) else { return };
-            let Some(op) = op_of(&op) else { return };
-            c.field = field.to_string();
-            c.op = op;
-            c.values = match op {
-                ChipOp::Exists | ChipOp::NotExists => Vec::new(),
-                ChipOp::In => value.split(',').map(|v| v.trim()).filter(|v| !v.is_empty()).map(value_json).collect(),
-                _ => vec![value_json(&value)],
-            };
+        g.on_match_chip_edited(move |i, field, op, value| me.match_edit(|rows| {
+            let (Some(r), Some(op)) = (rows.get_mut(i.max(0) as usize), op_of(&op)) else { return };
+            *r = r.edited(&field, op, &value);
         }));
         let me = self.clone();
-        g.on_match_chip_add(move || me.chip_edit(|chips| chips.push(Chip::new("field", ChipOp::Eq, vec!["\"value\"".into()]))));
+        g.on_match_chip_add(move || me.match_edit(|rows| rows.push(MatchRow { field: String::new(), op: ChipOp::Eq, value: String::new() })));
         let me = self.clone();
-        g.on_match_chip_remove(move |i| me.chip_edit(|chips| {
+        g.on_match_chip_remove(move |i| me.match_edit(|rows| {
             let i = i.max(0) as usize;
-            if i < chips.len() {
-                chips.remove(i);
+            if i < rows.len() {
+                rows.remove(i);
             }
         }));
     }
@@ -123,23 +140,59 @@ impl QueryTabs {
     /// Re-parses the editor text into the shown tab's cards (switching to Builder).
     pub(in crate::controllers::query) fn builder_sync_from_script(self: &Arc<Self>, id: u64) {
         let text = editor::text(id);
-        let changed = self.with_tab(id, |t| {
-            let before = t.builder.stages.clone();
-            t.builder.sync(&text, now_ms());
-            first_change(&before, &t.builder.stages).is_some() || t.builder.counts.is_empty()
+        let ns = (self.with_tab(id, |t| t.session.clone()).unwrap_or_default(), self.own_db(id));
+        let from = self.with_tab(id, |t| {
+            let b = &mut t.builder;
+            let before = b.stages.clone();
+            b.sync(&text);
+            if b.read_from != ns {
+                // Another session or database: nothing read so far applies.
+                b.read_from = ns;
+                b.indexes.clear();
+                b.counts.clear();
+                return Some(0);
+            }
+            first_change(&before, &b.stages).or_else(|| b.counts.is_empty().then_some(0))
         });
-        if changed == Some(true) {
-            self.builder_after_edit(id, 0);
+        if let Some(from) = from.flatten() {
+            self.builder_after_edit(id, from, false);
         }
+    }
+
+    /// The database runs of tab `id` go to on its own session: the selected one belongs to another
+    /// server while a session switch is still unconfirmed.
+    fn own_db(&self, id: u64) -> String {
+        let intended = self.intended_session(id);
+        match self.with_tab(id, |t| (t.session.clone(), t.db.clone())) {
+            Some((session, db)) if intended.is_some_and(|s| s != session) => db,
+            _ => self.current_db(id),
+        }
+    }
+
+    /// Where the pipeline of tab `id` reads: its own `getSiblingDB`, else the database runs go to.
+    fn builder_ns(&self, id: u64) -> Option<(String, String, String)> {
+        let current = self.own_db(id);
+        let (session, target) = self.with_tab(id, |t| (t.session.clone(), t.builder.target.clone()))?;
+        let db = target.db.unwrap_or(current);
+        (!db.is_empty() && !target.coll.is_empty()).then_some((session, db, target.coll))
     }
 
     /// Applies a card edit to the shown tab; when the stages changed, regenerates the script and
     /// recounts from the first changed card.
     fn builder_edit(self: &Arc<Self>, f: impl FnOnce(&mut Builder) -> bool) {
         let Some(id) = self.active_id() else { return };
+        // The script changed behind the cards: show it, never overwrite it with an old pipeline.
+        let text = editor::text(id);
+        if self.with_tab(id, |t| t.builder.is_synced_with(&text)) == Some(false) {
+            self.builder_sync_from_script(id);
+            return self.refresh();
+        }
         let out = self.with_tab(id, |t| {
+            if t.builder.parse_error {
+                return (None, None, false); // the script is not what the cards say: never overwrite it
+            }
             let before = t.builder.stages.clone();
-            let sel_before = t.builder.selected;
+            let sel_before = t.builder.selected.clone();
             let changed = f(&mut t.builder);
             let from = first_change(&before, &t.builder.stages);
             let script = (changed || from.is_some()).then(|| t.builder.regenerate());
@@ -151,44 +204,54 @@ impl QueryTabs {
             editor::set_text(id, &script);
         }
         if let Some(from) = from {
-            self.builder_after_edit(id, from);
+            self.builder_after_edit(id, from, true);
         } else if reselected {
-            self.builder_preview_selected(id);
+            self.builder_preview_selected(id, false);
+        }
+        // The shown preview belonged to a card that is gone.
+        if reselected && self.with_tab(id, |t| t.builder.selected.is_none()) == Some(true) {
+            return self.clear_preview();
         }
         self.refresh();
     }
 
     /// After a change at `from`: stale outputs / counts from there on, recount (debounced), load the
     /// index lists the warnings need, re-preview the selection and reload its field suggestions.
-    fn builder_after_edit(self: &Arc<Self>, id: u64, from: usize) {
+    /// `typing`: wait for a pause first.
+    fn builder_after_edit(self: &Arc<Self>, id: u64, from: usize, typing: bool) {
         self.with_tab(id, |t| t.builder.invalidate_from(from));
         self.builder_counts(id, from);
         self.builder_indexes(id);
-        self.builder_preview_selected(id);
+        self.builder_preview_selected(id, typing);
     }
 
     fn builder_counts(self: &Arc<Self>, id: u64, from: usize) {
-        let Some((session, db, coll, seq, jobs)) = self.with_tab(id, |t| {
-            let (seq, jobs) = t.builder.begin_counts(from);
-            (t.session.clone(), t.db.clone(), t.builder.coll.clone(), seq, jobs)
+        let ns = self.builder_ns(id);
+        let Some((seq, jobs)) = self.with_tab(id, |t| {
+            if let Some(task) = t.builder.count_task.take() {
+                task.abort();
+            }
+            let counts = t.builder.begin_counts(from);
+            if ns.is_none() {
+                t.builder.counts.clear();
+            }
+            counts
         }) else {
             return;
         };
-        if db.is_empty() || coll.is_empty() || jobs.is_empty() {
-            return;
-        }
+        let Some(ns) = ns else { return };
         let timeout = self.timeout_ms().min(COUNT_TIMEOUT_MS);
-        self.builder_count_step(id, seq, Arc::new((session, db, coll)), jobs, 0, timeout);
+        self.builder_count_step(id, seq, Arc::new(ns), jobs, 0, timeout);
     }
 
     /// Counts card `k` of `jobs`, then the next one (each result shows as it arrives).
     fn builder_count_step(self: &Arc<Self>, id: u64, seq: u64, ns: Arc<(String, String, String)>, jobs: Vec<(String, String)>, k: usize, timeout: u64) {
         let Some((stage_id, pipeline)) = jobs.get(k).cloned() else { return };
         let (core, me, me2, ns2) = (self.b.core.clone(), self.clone(), self.clone(), ns.clone());
-        self.b.run(
+        let task = self.b.run_abortable(
             async move {
                 if k == 0 {
-                    tokio::time::sleep(Duration::from_millis(COUNT_DEBOUNCE_MS)).await;
+                    tokio::time::sleep(Duration::from_millis(EDIT_DEBOUNCE_MS)).await;
                 }
                 if me2.with_tab(id, |t| t.builder.count_seq) != Some(seq) {
                     return None; // superseded by a newer edit
@@ -211,13 +274,12 @@ impl QueryTabs {
                 }
             },
         );
+        self.with_tab(id, |t| t.builder.count_task = Some(task));
     }
 
     fn builder_indexes(self: &Arc<Self>, id: u64) {
-        let Some((session, db, wanted)) = self.with_tab(id, |t| (t.session.clone(), t.db.clone(), t.builder.missing_indexes())) else { return };
-        if db.is_empty() {
-            return;
-        }
+        let Some((session, db, _)) = self.builder_ns(id) else { return };
+        let wanted = self.with_tab(id, |t| t.builder.missing_indexes()).unwrap_or_default();
         for coll in wanted {
             let (core, s, d, c) = (self.b.core.clone(), session.clone(), db.clone(), coll.clone());
             let me = self.clone();
@@ -233,7 +295,9 @@ impl QueryTabs {
 
     /// Field suggestions for the input of stage `at` (FieldPicker): the sampled output of the stage
     /// before it, or the collection for the first stage (0.6.0 `fieldsAt`).
-    fn builder_load_fields(self: &Arc<Self>, id: u64, at: usize) {
+    fn builder_load_fields(self: &Arc<Self>, id: u64, at: usize, typing: bool) {
+        let ns = self.builder_ns(id);
+        let me2 = self.clone();
         let Some(job) = self.with_tab(id, |t| {
             let b = &mut t.builder;
             b.fields_seq += 1;
@@ -243,27 +307,32 @@ impl QueryTabs {
                 return None;
             }
             let pipeline = b.prefix_json(at.checked_sub(1))?.0;
-            Some((t.session.clone(), t.db.clone(), b.coll.clone(), pipeline, key, b.fields_seq))
+            Some((pipeline, key, b.fields_seq))
         }) else {
             return self.refresh();
         };
-        let Some((session, db, coll, pipeline, key, seq)) = job else { return self.refresh() };
-        if db.is_empty() || coll.is_empty() {
-            return;
-        }
+        let (Some((pipeline, key, seq)), Some((session, db, coll))) = (job, ns) else { return self.refresh() };
         let (core, timeout) = (self.b.core.clone(), self.timeout_ms());
         let me = self.clone();
         self.b.run(
             async move {
+                if typing {
+                    tokio::time::sleep(Duration::from_millis(EDIT_DEBOUNCE_MS)).await;
+                    if me2.with_tab(id, |t| t.builder.fields_seq) != Some(seq) {
+                        return None;
+                    }
+                }
                 query::aggregate(session, db, coll, pipeline, Some(0), Some(PREVIEW_SAMPLE_SIZE), Some(timeout), core.clone(), core.state::<AppState>())
                     .await
                     .map(|docs| docs.iter().filter_map(|d| serde_json::from_str::<Doc>(d.get()).ok()).collect::<Vec<Doc>>())
+                    .ok() // no suggestions, as 0.6.0
             },
-            move |_, res| {
-                let Ok(docs) = res else { return }; // no suggestions, as 0.6.0
+            move |_, docs| {
+                let Some(docs) = docs else { return };
                 me.with_tab(id, |t| {
-                    t.builder.outputs.insert(key, docs.clone());
+                    // Sampled for an older pipeline: neither shown nor cached.
                     if t.builder.fields_seq == seq {
+                        t.builder.outputs.insert(key, docs.clone());
                         t.builder.set_fields(at, &docs);
                     }
                 });
@@ -275,24 +344,19 @@ impl QueryTabs {
     fn builder_load_fields_at_end(self: &Arc<Self>) {
         let Some(id) = self.active_id() else { return };
         let Some(end) = self.with_tab(id, |t| t.builder.stages.len()) else { return };
-        self.builder_load_fields(id, end);
+        self.builder_load_fields(id, end, false);
     }
 
-    fn chip_edit(self: &Arc<Self>, f: impl FnOnce(&mut Vec<Chip>)) {
-        self.builder_edit(|b| {
-            let Some(i) = b.selected else { return false };
-            let Some(mut chips) = b.chips(i) else { return false };
-            f(&mut chips);
-            b.set_chips(i, &chips)
-        });
+    fn match_edit(self: &Arc<Self>, f: impl FnOnce(&mut Vec<MatchRow>)) {
+        self.builder_edit(|b| b.selected().is_some_and(|i| b.match_edit(i, f)));
     }
 
     pub(in crate::controllers::query) fn builder_move_match_first(self: &Arc<Self>, id: u64) -> bool {
-        let script = self.with_tab(id, |t| t.builder.move_match_first().then(|| t.builder.regenerate())).flatten();
+        let script = self.with_tab(id, |t| (!t.builder.parse_error && t.builder.move_match_first()).then(|| t.builder.regenerate())).flatten();
         match script {
             Some(s) => {
                 editor::set_text(id, &s);
-                self.builder_after_edit(id, 0);
+                self.builder_after_edit(id, 0, false);
                 true
             }
             None => false,
@@ -303,8 +367,8 @@ impl QueryTabs {
     fn stage_select(self: &Arc<Self>, i: usize) {
         let Some(id) = self.active_id() else { return };
         let Some(deselect) = self.with_tab(id, |t| {
-            let deselect = t.builder.selected == Some(i);
-            t.builder.selected = if deselect { None } else { Some(i) };
+            let deselect = t.builder.selected() == Some(i);
+            t.builder.select((!deselect).then_some(i));
             deselect
         }) else {
             return;
@@ -312,31 +376,32 @@ impl QueryTabs {
         if deselect {
             return self.clear_preview();
         }
-        self.builder_preview_selected(id);
+        self.builder_preview_selected(id, false);
         self.refresh();
     }
 
     /// Previews the pipeline through the selected card and loads its field suggestions.
-    fn builder_preview_selected(self: &Arc<Self>, id: u64) {
-        let Some(Some((session, db, coll, pipeline, seq, i))) = self.with_tab(id, |t| {
-            let i = t.builder.selected?;
-            t.builder.preview_seq += 1;
-            t.preview_loading = false; // an older preview's answer is dropped
-            Some((t.session.clone(), t.db.clone(), t.builder.coll.clone(), t.builder.preview_pipeline(i), t.builder.preview_seq, i))
+    fn builder_preview_selected(self: &Arc<Self>, id: u64, typing: bool) {
+        let ns = self.builder_ns(id);
+        let Some(Some((pipeline, seq, i, stage_id))) = self.with_tab(id, |t| {
+            let i = t.builder.selected()?;
+            t.abandon_preview();
+            let b = &t.builder;
+            Some((b.preview_pipeline(i), b.preview_seq, i, b.stages[i].id.clone()))
         }) else {
             return;
         };
-        self.builder_load_fields(id, i);
-        let Some((pipeline, stage, of)) = pipeline else { return };
-        if db.is_empty() || coll.is_empty() {
-            return;
-        }
+        self.builder_load_fields(id, i, typing);
+        let (Some((pipeline, stage, of)), Some((session, db, coll))) = (pipeline, ns) else { return };
         self.with_tab(id, |t| t.preview_loading = true);
         self.refresh();
         let (core, timeout) = (self.b.core.clone(), self.timeout_ms());
         let me = self.clone();
-        self.b.run(
+        let task = self.b.run_abortable(
             async move {
+                if typing {
+                    tokio::time::sleep(Duration::from_millis(EDIT_DEBOUNCE_MS)).await;
+                }
                 query::aggregate(session, db, coll, pipeline, Some(0), Some(PREVIEW_SAMPLE_SIZE), Some(timeout), core.clone(), core.state::<AppState>())
                     .await
                     .map(|docs| docs.iter().map(|d| d.get().to_string()).collect::<Vec<String>>())
@@ -350,20 +415,19 @@ impl QueryTabs {
                 match res {
                     Ok(rows) => {
                         me.with_tab(id, |t| {
-                            if let Some(s) = t.builder.stages.get(i) {
-                                let docs = rows.iter().filter_map(|r| serde_json::from_str::<Doc>(r).ok()).collect();
-                                t.builder.outputs.insert(s.id.clone(), docs);
-                            }
+                            let docs = rows.iter().filter_map(|r| serde_json::from_str::<Doc>(r).ok()).collect();
+                            t.builder.outputs.insert(stage_id, docs);
                         });
                         me.show_preview(id, rows, stage, of)
                     }
                     Err(e) => {
-                        me.with_tab(id, |t| t.error = Some(e));
+                        me.with_tab(id, |t| t.preview_error = Some(e));
                         me.refresh();
                     }
                 }
             },
         );
+        self.with_tab(id, |t| t.builder.preview_task = Some(task));
     }
 
     /// The preview temporarily replaces the result; the run's own result comes back on
@@ -384,6 +448,8 @@ impl QueryTabs {
         let Some(id) = self.active_id() else { return };
         let restored = self.with_tab(id, |t| {
             t.builder.selected = None;
+            // A preview still on its way must not show up afterwards.
+            t.abandon_preview();
             t.preview = None;
             match t.preview_stash.take() {
                 Some(s) => {
@@ -399,50 +465,56 @@ impl QueryTabs {
         self.refresh();
     }
 
-    pub(in crate::controllers::query) fn push_builder(&self, ui: &AppWindow, t: &Tab) {
+    /// `db`: the database shown for the tab.
+    pub(in crate::controllers::query) fn push_builder(&self, ui: &AppWindow, t: &Tab, db: &str) {
         let g = ui.global::<QueryUi>();
         let b = &t.builder;
-        g.set_stages(ModelRc::new(VecModel::from(b.rows(now_ms()))));
+        let now = (t.id, b.selected.clone());
+        let (other_tab, other_card) = SHOWN.with_borrow_mut(|s| {
+            let changed = (s.0 != now.0, *s != now);
+            *s = now;
+            changed
+        });
+        let selected = b.selected();
+        let stages = if b.parse_error { Vec::new() } else { b.rows(now_ms()) };
+        if let Some(m) = put_rows(g.get_stages(), stages, other_tab) {
+            g.set_stages(m);
+        }
         g.set_builder_parse_error(b.parse_error);
         g.set_builder_discarded(b.discarded as i32);
-        g.set_builder_coll(b.coll.as_str().into());
-        g.set_selected_stage(b.selected.map_or(-1, |i| i as i32));
+        g.set_builder_coll(b.namespace().into());
+        g.set_selected_stage(selected.map_or(-1, |i| i as i32));
         g.set_pipeline_copied(b.copied);
         let next: Vec<slint::SharedString> = if b.parse_error { Vec::new() } else { b.next_steps().into_iter().map(|s| s.label.into()).collect() };
-        g.set_next_steps(ModelRc::new(VecModel::from(next)));
+        if let Some(m) = put_rows(g.get_next_steps(), next, other_tab) {
+            g.set_next_steps(m);
+        }
         g.set_has_stage_clipboard(lock(&CLIPBOARD).is_some());
         let (stage, of) = t.preview.unwrap_or((0, 0));
         g.set_preview_stage(stage as i32);
         g.set_preview_of(of as i32);
-        let chips = b.selected.and_then(|i| b.chips(i).map(|c| (i, c)));
-        g.set_match_stage(chips.as_ref().map_or(-1, |(i, _)| *i as i32));
-        let rows: Vec<MatchChipRow> = chips
-            .map(|(_, c)| c)
-            .unwrap_or_default()
-            .iter()
-            .map(|c| MatchChipRow {
-                field: c.field.as_str().into(),
-                op: c.op.as_str().into(),
-                value: c.values.iter().map(|v| value_text(v)).collect::<Vec<_>>().join(", ").into(),
-            })
-            .collect();
-        g.set_match_chips(ModelRc::new(VecModel::from(rows)));
+        let conditions = selected.and_then(|i| b.match_rows(i).map(|c| (i, c)));
+        g.set_match_stage(conditions.as_ref().map_or(-1, |(i, _)| *i as i32));
+        let rows: Vec<MatchChipRow> =
+            conditions.map(|(_, c)| c).unwrap_or_default().iter().map(|r| MatchChipRow { field: r.field.as_str().into(), op: r.op.as_str().into(), value: r.value.as_str().into() }).collect();
+        if let Some(m) = put_rows(g.get_match_chips(), rows, other_card) {
+            g.set_match_chips(m);
+        }
         // Structured form of the selected card.
-        let form = b.selected.and_then(|i| b.form_model(i).filter(|f| !forms::kind_of(f).is_empty()).map(|f| (i, f)));
+        let form = selected.and_then(|i| b.form_model(i).filter(|f| !forms::kind_of(f).is_empty()).map(|f| (i, f)));
         let (check, frows) = form.as_ref().map(|(_, f)| forms::rows(f)).unwrap_or_default();
         g.set_form_stage(form.as_ref().map_or(-1, |(i, _)| *i as i32));
         g.set_form_check(check);
-        g.set_form_rows(ModelRc::new(VecModel::from(
-            frows
-                .into_iter()
-                .map(|r| FormRow { kind: r.kind.into(), a: r.a.into(), b: r.b.into(), c: r.c.into(), idx: r.idx, removable: r.removable })
-                .collect::<Vec<_>>(),
-        )));
+        let frows: Vec<FormRow> =
+            frows.into_iter().map(|r| FormRow { kind: r.kind.into(), a: r.a.into(), b: r.b.into(), c: r.c.into(), idx: r.idx, removable: r.removable }).collect();
+        if let Some(m) = put_rows(g.get_form_rows(), frows, other_card) {
+            g.set_form_rows(m);
+        }
         // Field suggestions: for the selected card's input, or the end (template questions).
-        let target = if b.tpl.is_some() { Some(b.stages.len()) } else { b.selected };
+        let target = if b.tpl.is_some() { Some(b.stages.len()) } else { selected };
         let fields: &[FieldInfo] = if target.is_some() && b.fields_at == target { &b.fields } else { &[] };
         g.set_stage_fields(crate::controllers::suggest::fields(fields));
-        let colls = self.sessions.coll_context(&t.session, &t.db).map(|c| c.2).unwrap_or_default();
+        let colls = self.sessions.coll_context(&t.session, b.target.db.as_deref().unwrap_or(db)).map(|c| c.2).unwrap_or_default();
         g.set_builder_collections(crate::controllers::suggest::labels(&colls));
         // Template questions.
         g.set_tpl_picked(b.tpl.as_ref().map_or(-1, |(i, _)| *i as i32));
@@ -457,7 +529,10 @@ impl QueryTabs {
                     .collect()
             })
             .unwrap_or_default();
-        g.set_tpl_questions(ModelRc::new(VecModel::from(qs)));
+        let other_template = g.get_tpl_questions().row_count() != qs.len();
+        if let Some(m) = put_rows(g.get_tpl_questions(), qs, other_tab || other_template) {
+            g.set_tpl_questions(m);
+        }
         g.set_tpl_ready(b.tpl_ready());
     }
 }

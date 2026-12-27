@@ -64,10 +64,14 @@ impl Atlas {
         g.on_forget(move || {
             let id = me.client_id();
             let core = me.b.core.clone();
-            let _ = atlas_forget_credentials(core.clone(), core.state::<VaultSession>(), core.state::<AtlasState>(), id);
+            let res = atlas_forget_credentials(core.clone(), core.state::<VaultSession>(), core.state::<AtlasState>(), id);
             {
                 let mut st = lock(&me.st);
-                *st = State { loaded: true, ..State::default() };
+                match res {
+                    Ok(_) => *st = State { loaded: true, ..State::default() },
+                    // Still stored: say so.
+                    Err(e) => st.error = Some(error_msg(&e)),
+                }
             }
             me.b.with_ui(|ui| me.push(ui));
         });

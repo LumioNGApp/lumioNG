@@ -111,7 +111,7 @@ component IndexesTab inherits VerticalLayout {
             padding-top: 0.375 * Theme.rem;
             padding-bottom: 0.375 * Theme.rem;
             spacing: 0.75 * Theme.rem;
-            BarButton { text: @tr("index_panel_create" => "+ Create index"); clicked => { AdminUi.create-open = !AdminUi.create-open; } }
+            BarButton { text: @tr("index_panel_create" => "+ Create index"); clicked => { if (AdminUi.create-open) { AdminUi.create-cancel(); } else { AdminUi.create-open = true; } } }
             Text {
                 vertical-alignment: center;
                 font-size: Theme.font-size * 12 / 13;
@@ -194,7 +194,7 @@ component IndexesTab inherits VerticalLayout {
             HorizontalLayout {
                 alignment: end;
                 spacing: 0.5 * Theme.rem;
-                Button { text: @tr("common_cancel" => "Cancel"); clicked => { AdminUi.create-open = false; } }
+                Button { text: @tr("common_cancel" => "Cancel"); clicked => { AdminUi.create-cancel(); } }
                 Button { text: AdminUi.busy ? @tr("common_running" => "Running…") : @tr("common_create" => "Create"); primary: true; enabled: !AdminUi.busy; clicked => { AdminUi.create(); } }
             }
         }
@@ -515,7 +515,7 @@ component InfoTab inherits ScrollView {
         if !AdminUi.validator-open: HorizontalLayout {
             alignment: start;
             padding-top: 0.5 * Theme.rem;
-            BarButton { text: @tr("collection_info_edit_validator" => "Edit validator…"); clicked => { AdminUi.edit-validator(); } }
+            BarButton { text: @tr("collection_info_edit_validator" => "Edit validator…"); enabled: AdminUi.options-loaded; clicked => { AdminUi.edit-validator(); } }
         }
         if AdminUi.validator-open: VerticalLayout {
             spacing: 0.375 * Theme.rem;
@@ -634,9 +634,9 @@ component InfoTab inherits ScrollView {
                 spacing: 0.5 * Theme.rem;
                 alignment: start;
                 Text { text: @tr("collection_info_validation_level" => "Validation level"); color: Theme.muted; vertical-alignment: center; }
-                ComboBox { model: ["off", "moderate", "strict"]; current-index <=> AdminUi.validator-level; }
+                ComboBox { model: AdminUi.validator-levels; current-index <=> AdminUi.validator-level; }
                 Text { text: @tr("collection_info_validation_action" => "Validation action"); color: Theme.muted; vertical-alignment: center; }
-                ComboBox { model: ["error", "warn"]; current-index <=> AdminUi.validator-action; }
+                ComboBox { model: AdminUi.validator-actions; current-index <=> AdminUi.validator-action; }
             }
             if AdminUi.validator-error.key != "" || AdminUi.validator-error.arg != "": ErrorText { text: DocsMessages.text(AdminUi.validator-error); }
             HorizontalLayout {

@@ -194,7 +194,7 @@ fn collection_tab_behaviour(ui: &AppWindow, nav: &std::sync::Arc<Nav>, tabs: &st
     // The first load (generation 1) answers: 120 documents in total, 50 on this page.
     // LoadingState: the placeholder covers the empty grid until the first page arrives.
     assert!(c.get_first_loading());
-    tabs.apply(ui, 1, 1, Some(Ok(120)), Ok(PageResult { docs: raw_docs(50), used_skip: 0, loaded: None }), 7);
+    tabs.apply_both(ui, 1, 1, Some(Ok(120)), Ok(PageResult { docs: raw_docs(50), used_skip: 0, loaded: None }), 7);
     assert!(!c.get_busy());
     assert!(!c.get_first_loading());
     assert_eq!(c.get_table_rows().row_count(), 50);
@@ -391,7 +391,7 @@ fn inline_edit_flow(ui: &AppWindow, nav: &std::sync::Arc<Nav>, tabs: &std::sync:
     docs_ctl.set_log(move |_, cmd, _| l.lock().unwrap().push(cmd));
     nav.select_collection("s1", "shop", "inline");
     let id = tabs.shown_id().expect("view");
-    tabs.apply(ui, id, 1, Some(Ok(3)), page(), 1);
+    tabs.apply_both(ui, id, 1, Some(Ok(3)), page(), 1);
     assert_eq!(gb::doc_count(id), 3);
     let ns = || ("s1".to_string(), "shop".to_string(), "inline".to_string());
     let undo_len = || crate::controllers::undo::get().map_or(0, |u| u.entries().len());
@@ -457,6 +457,20 @@ fn inline_edit_flow(ui: &AppWindow, nav: &std::sync::Arc<Nav>, tabs: &std::sync:
     assert!(gb::inline_edit(id).is_none());
     c.set_edit_open(false);
 
+    // Rows read without a hidden column: an object is edited whole, never as the projected part.
+    tabs.hide_fields(id, &["meta.b"]);
+    let gen = tabs.last_load(id).unwrap().1;
+    tabs.apply_both(ui, id, gen, Some(Ok(3)), page(), 1);
+    tabs.grid_action(id, View::Table, GridAction::EditCell { row: 0, path: "meta".into() });
+    assert!(!c.get_edit_open(), "waits for the stored document");
+    let whole: lumio_domain::doc::Doc = serde_json::from_str(&format!(r#"{{"_id":{},"meta":{{"a":1,"b":"hidden"}}}}"#, gb::copy_id(id, 0).unwrap())).unwrap();
+    tabs.edit_fetched(id, 0, "meta", lumio_domain::docid::id_json(&whole).unwrap(), &whole);
+    assert!(c.get_edit_open() && c.get_edit_text().contains("hidden"));
+    c.set_edit_open(false);
+    tabs.hide_fields(id, &[]);
+    let gen = tabs.last_load(id).unwrap().1;
+    tabs.apply_both(ui, id, gen, Some(Ok(3)), page(), 1);
+
     // Focus lost with a changed value asks first (0.6.0 cellEditBlur); Cancel discards.
     tabs.grid_action(id, View::Table, GridAction::EditCell { row: 1, path: "name".into() });
     tabs.grid_action(id, View::Table, GridAction::EditBlurred { row: 1, path: "name".into(), text: "typed".into() });
@@ -485,11 +499,10 @@ fn inline_edit_flow(ui: &AppWindow, nav: &std::sync::Arc<Nav>, tabs: &std::sync:
 
     // a_write_whose_editor_went_away_does_not_block_later_edits (review fix 1): typed, then Refresh
     // while "Save changes?" is open; the new page closed the editor, so Save writes nothing.
-    let mut gen = 1;
-    let mut reload = || {
-        gen += 1;
+    let reload = || {
         tabs.command("refresh");
-        tabs.apply(ui, id, gen, Some(Ok(3)), page(), 1);
+        let gen = tabs.last_load(id).unwrap().1;
+        tabs.apply_both(ui, id, gen, Some(Ok(3)), page(), 1);
     };
     tabs.grid_action(id, View::Table, GridAction::EditCell { row: 0, path: "name".into() });
     tabs.grid_action(id, View::Table, GridAction::EditBlurred { row: 0, path: "name".into(), text: "half".into() });
@@ -546,7 +559,7 @@ fn inline_edit_flow(ui: &AppWindow, nav: &std::sync::Arc<Nav>, tabs: &std::sync:
     // The edit dialog of an evicted view closes too (its Save would do nothing).
     nav.select_collection("s1", "shop", "inline");
     let back = tabs.shown_id().unwrap();
-    tabs.apply(ui, back, 1, Some(Ok(1)), Ok(PageResult { docs: vec![serde_json::value::RawValue::from_string(r#"{"_id":1,"meta":{"a":1}}"#.into()).unwrap()], used_skip: 0, loaded: None }), 1);
+    tabs.apply_both(ui, back, 1, Some(Ok(1)), Ok(PageResult { docs: vec![serde_json::value::RawValue::from_string(r#"{"_id":1,"meta":{"a":1}}"#.into()).unwrap()], used_skip: 0, loaded: None }), 1);
     tabs.grid_action(back, View::Table, GridAction::EditCell { row: 0, path: "meta".into() });
     assert!(c.get_edit_open());
     nav.select_collection("s1", "shop", "other");
@@ -571,7 +584,7 @@ fn staged_commit_flow(ui: &AppWindow, nav: &std::sync::Arc<Nav>, tabs: &std::syn
         nav.select_collection("s1", "shop", "staged");
         let id = tabs.shown_id().expect("view");
         let docs = (0..3).map(|i| serde_json::value::RawValue::from_string(format!(r#"{{"_id":{{"$numberInt":"{i}"}},"name":"n{i}"}}"#)).unwrap()).collect();
-        tabs.apply(ui, id, 1, Some(Ok(3)), Ok(PageResult { docs, used_skip: 0, loaded: None }), 1);
+        tabs.apply_both(ui, id, 1, Some(Ok(3)), Ok(PageResult { docs, used_skip: 0, loaded: None }), 1);
         id
     };
     let stage = |id: u64, row: usize, text: &str| {
@@ -599,7 +612,7 @@ fn staged_commit_flow(ui: &AppWindow, nav: &std::sync::Arc<Nav>, tabs: &std::syn
     assert_eq!(c.get_pending_count(), 1, "the edit staged meanwhile stays");
     assert!(c.get_table_rows().row_data(1).unwrap().iter().any(|cell| cell.6 == "b" && cell.3), "still drawn as pending");
     // Free again once it answered.
-    tabs.apply(ui, back, 2, Some(Ok(3)), Ok(PageResult { docs: Vec::new(), used_skip: 0, loaded: None }), 1);
+    tabs.apply_both(ui, back, 2, Some(Ok(3)), Ok(PageResult { docs: Vec::new(), used_skip: 0, loaded: None }), 1);
     c.invoke_commit_pending();
     assert!(c.get_busy(), "a new commit starts");
     tabs.pending_committed(ui, back, ns(), Committed::default());
@@ -730,6 +743,13 @@ fn toast_and_undo_behaviour(ui: &AppWindow) {
     assert!(!ui.get_toasts().iter().any(|t| t.id == id), "and the toast is gone");
     // A recorded write offers "Undo" in its toast and the pending bar.
     let u = undo::get().expect("installed by the collection tabs");
+    // A closed session takes its entries along; the others stay.
+    let before = u.entries().len();
+    let gone: lumio_domain::doc::Doc = serde_json::from_str(r#"{"_id":1}"#).unwrap();
+    u.record("closing", "shop", "orders", lumio_domain::undo::UndoKind::Insert { doc: gone }, false);
+    assert_eq!(u.entries().len(), before + 1);
+    undo::forget_session("closing");
+    assert_eq!(u.entries().len(), before);
     let doc: lumio_domain::doc::Doc = serde_json::from_str(r#"{"_id":1}"#).unwrap();
     u.record("s1", "shop", "orders", lumio_domain::undo::UndoKind::Insert { doc }, true);
     assert!(ui.global::<CollUi>().get_undo_available());
@@ -969,7 +989,7 @@ fn connection_ui_behaviour_headless() {
     shell_commands_flow(&ui, &nav, &commands, &server, &prefs);
     tab_bar_flow(&ui, &nav, &sessions);
     document_tab_save_flow(&ui, &nav, &commands);
-    closing_a_session_releases_its_query_editors_and_watch_streams(&ui, &nav, &sessions, &server);
+    closing_a_session_keeps_its_queries_and_releases_its_watch_streams(&ui, &nav, &sessions, &server);
     sidebar_and_gridfs_flow(&ui, &nav, &tabs, &sessions);
 
     drop(ui);
@@ -1006,7 +1026,7 @@ fn collection_links_flow(ui: &AppWindow, b: &Bridge, nav: &std::sync::Arc<Nav>, 
     nav.session_connected(&sid);
     nav.select_collection(&sid, "shop", "items");
     let id = tabs.shown_id().expect("the items view");
-    tabs.apply(ui, id, 1, Some(Ok(10)), Ok(PageResult { docs: raw_docs(10), used_skip: 0, loaded: None }), 3);
+    tabs.apply_both(ui, id, 1, Some(Ok(10)), Ok(PageResult { docs: raw_docs(10), used_skip: 0, loaded: None }), 3);
 
     // ---- row menu → document form / duplicate / Watch -------------------------------------------
     tabs.grid_action(id, View::Table, GridAction::ContextMenu { row: 3, path: Some("name".into()), x: 5.0, y: 5.0 });
@@ -1016,7 +1036,9 @@ fn collection_links_flow(ui: &AppWindow, b: &Bridge, nav: &std::sync::Arc<Nav>, 
     }
     let close_shown = || n.invoke_close_work(n.get_work_tabs().row_data(n.get_active_work() as usize).expect("shown work tab").id);
     c.invoke_menu_action("open".into());
-    assert_eq!(n.get_work_kind(), "document", "Open document opens a document tab");
+    assert!(n.get_on_destination(), "the stored document is read first");
+    nav.open_document(Some(&sid), "shop", "items", crate::controllers::nav::DocMode::Edit, gb::doc(id, 3));
+    assert_eq!(n.get_work_kind(), "document");
     close_shown();
     assert!(n.get_on_destination());
     tabs.grid_action(id, View::Table, GridAction::NewDocument);
@@ -1051,7 +1073,7 @@ fn collection_links_flow(ui: &AppWindow, b: &Bridge, nav: &std::sync::Arc<Nav>, 
     d.invoke_close_screen();
 
     // ---- scoped export: selection, columns from the page, hidden ones unticked ----------------------
-    tabs.apply(ui, id, 2, Some(Ok(1)), Ok(PageResult { docs: raw_docs(4), used_skip: 0, loaded: None }), 3);
+    tabs.apply_both(ui, id, 2, Some(Ok(1)), Ok(PageResult { docs: raw_docs(4), used_skip: 0, loaded: None }), 3);
     gb::select_rows(id, &[0, 1]);
     tabs.grid_action(id, View::Table, GridAction::ContextMenu { row: 0, path: None, x: 5.0, y: 5.0 });
     c.invoke_menu_action("export_sel".into());
@@ -1077,7 +1099,7 @@ fn collection_links_flow(ui: &AppWindow, b: &Bridge, nav: &std::sync::Arc<Nav>, 
     assert!(!c.get_busy());
     docs.changed(ui, &sid, "shop", "items");
     assert!(c.get_busy(), "the tab reloads after a write");
-    tabs.apply(ui, id, 3, Some(Ok(4)), Ok(PageResult { docs: raw_docs(4), used_skip: 0, loaded: None }), 3);
+    tabs.apply_both(ui, id, 3, Some(Ok(4)), Ok(PageResult { docs: raw_docs(4), used_skip: 0, loaded: None }), 3);
     let tools = ui.global::<ToolsUi>();
     let before = tools.get_jobs_running();
     let job = docs.register_job(ui, "jobs_export_label", "shop.items", None);
@@ -1113,9 +1135,9 @@ fn collection_links_flow(ui: &AppWindow, b: &Bridge, nav: &std::sync::Arc<Nav>, 
     prefs.set(SNAPSHOT_KEY, "");
     ws.init(); // nothing to offer: settles and starts saving
     let snap = lumio_domain::workspace_snapshot::parse_snapshot(prefs.get(SNAPSHOT_KEY).as_deref()).expect("snapshot written");
-    assert_eq!(snap.tabs.len(), 1);
-    assert_eq!((snap.tabs[0].conn_id, snap.tabs[0].coll.as_deref()), (5, Some("items")));
-    assert_eq!(snap.tabs[0].filter_text, "{name: 'n3'}", "the typed filter is kept");
+    let mine: Vec<_> = snap.tabs.iter().filter(|t| t.conn_id == 5).collect();
+    assert_eq!(mine.iter().map(|t| t.coll.as_deref()).collect::<Vec<_>>(), [Some("items")]);
+    assert_eq!(mine[0].filter_text, "{name: 'n3'}", "the typed filter is kept");
     // Nothing changed since: the snapshot is not built again (the marker stays).
     prefs.set(SNAPSHOT_KEY, "unchanged");
     ws.save_now();
@@ -1133,6 +1155,10 @@ fn collection_links_flow(ui: &AppWindow, b: &Bridge, nav: &std::sync::Arc<Nav>, 
     assert_eq!(w.get_prod_list(), "Main (PROD)");
     find(ui, "Skip these", AccessibleRole::Button).invoke_accessible_default_action();
     assert_eq!(w.get_stage(), "");
+    // tabs_that_were_not_restored_stay_in_the_snapshot: the next start offers them again
+    let snap = lumio_domain::workspace_snapshot::parse_snapshot(prefs.get(SNAPSHOT_KEY).as_deref()).unwrap();
+    assert!(snap.tabs.iter().any(|t| (t.conn_id, t.coll.as_deref()) == (9, Some("b"))), "{snap:?}");
+    assert!(snap.tabs.iter().any(|t| t.conn_id == 5), "the open tabs are saved too");
 }
 
 /// App shell: quit confirmation (running tasks), command registry (enabled states, Go to / tab
@@ -1291,7 +1317,7 @@ fn data_view_cache_flow(ui: &AppWindow, nav: &std::sync::Arc<Nav>, tabs: &std::s
     // show_reuses_the_session_view_across_host_and_back
     nav.select_collection("s2", "shop", "a");
     let a = tabs.shown_id().expect("view of a");
-    tabs.apply(ui, a, 1, Some(Ok(3)), page(3), 1);
+    tabs.apply_both(ui, a, 1, Some(Ok(3)), page(3), 1);
     assert_eq!(c.get_table_rows().row_count(), 3);
     nav.select_host("s2");
     assert_eq!(tabs.shown_target(), None);
@@ -1314,15 +1340,15 @@ fn data_view_cache_flow(ui: &AppWindow, nav: &std::sync::Arc<Nav>, tabs: &std::s
     assert_eq!(gb::doc_count(a), 0, "the old version's grid views are gone");
 
     // show_another_collection_evicts_and_removes_grid_views
-    tabs.apply(ui, a2, 1, Some(Ok(5)), page(5), 1);
+    tabs.apply_both(ui, a2, 1, Some(Ok(5)), page(5), 1);
     assert_eq!(gb::doc_count(a2), 5);
     nav.select_collection("s2", "shop", "b");
     let b = tabs.shown_id().expect("view of b");
     assert_eq!(gb::doc_count(a2), 0, "switching collection evicts the session's view");
 
     // a_page_of_the_previous_collection_arriving_late_is_dropped (Review Focus 5)
-    tabs.apply(ui, b, 1, Some(Ok(2)), page(2), 1);
-    tabs.apply(ui, a2, 2, Some(Ok(9)), page(9), 1);
+    tabs.apply_both(ui, b, 1, Some(Ok(2)), page(2), 1);
+    tabs.apply_both(ui, a2, 2, Some(Ok(9)), page(9), 1);
     assert_eq!(tabs.shown_target(), Some(("s2".into(), "shop".into(), "b".into())));
     assert_eq!(gb::doc_count(b), 2);
     assert_eq!(gb::doc_count(a2), 0, "the evicted view stays gone");
@@ -1348,7 +1374,7 @@ fn data_view_cache_flow(ui: &AppWindow, nav: &std::sync::Arc<Nav>, tabs: &std::s
     // on the way, the session's cached view (typed filter, page) and its rows stay.
     nav.select_collection("s2", "shop", "f");
     let fv = tabs.shown_id().expect("view of f");
-    tabs.apply(ui, fv, 1, Some(Ok(4)), page(4), 1);
+    tabs.apply_both(ui, fv, 1, Some(Ok(4)), page(4), 1);
     assert_eq!(gb::doc_count(fv), 4);
     docs.request_admin("s2", "shop", "e", "indexes");
     let n = ui.global::<NavUi>();
@@ -1500,8 +1526,8 @@ fn tab_bar_flow(ui: &AppWindow, nav: &std::sync::Arc<Nav>, sessions: &std::sync:
     sessions.close_session(&sid);
 }
 
-/// Review Focus 1: closing the session of the shown work tab releases its editors and streams.
-fn closing_a_session_releases_its_query_editors_and_watch_streams(ui: &AppWindow, nav: &std::sync::Arc<Nav>, sessions: &std::sync::Arc<Sessions>, server: &std::sync::Arc<crate::controllers::server::ServerTabs>) {
+/// Closing a session releases its streams; its Query tabs keep their text until they are closed.
+fn closing_a_session_keeps_its_queries_and_releases_its_watch_streams(ui: &AppWindow, nav: &std::sync::Arc<Nav>, sessions: &std::sync::Arc<Sessions>, server: &std::sync::Arc<crate::controllers::server::ServerTabs>) {
     use crate::controllers::nav_ctl::watch_scope;
     use crate::controllers::query::editor;
     let n = ui.global::<NavUi>();
@@ -1526,11 +1552,14 @@ fn closing_a_session_releases_its_query_editors_and_watch_streams(ui: &AppWindow
     assert_eq!(editor::text(q), "db.orders.find()");
     assert!(server.watch.is_open(&scope));
     sessions.close_session(&sid);
-    assert_eq!(editor::text(q), "", "the query editor is released");
+    assert_eq!(editor::text(q), "db.orders.find()", "the typed query is kept");
     assert!(!server.watch.is_live(&scope) && !server.watch.is_open(&scope), "the watch stream is released");
-    assert_eq!(n.get_work_tabs().row_count(), 1, "only the other session's tab is left");
+    assert_eq!(n.get_work_tabs().row_count(), 2, "the watch tab is gone");
+    nav.close_work(q);
+    assert_eq!(editor::text(q), "", "the query editor is released");
+    assert_eq!(n.get_work_tabs().row_count(), 1);
     assert_eq!(n.get_work_tabs().row_data(0).map(|t| t.id), Some(other as i32));
-    assert_eq!(n.get_active_work(), 0, "the shown tab was removed: its surviving neighbour shows");
+    assert_eq!(n.get_active_work(), 0, "the shown tab was closed: its neighbour shows");
     assert_eq!(editor::text(other), "db.keep.find()");
     nav.close_work(other);
 }
@@ -1718,8 +1747,16 @@ fn workspace_restore_flow(
         ui.global::<ShellUi>().set_modal("".into());
     }
 
-    for s in [&s21, &s22, &s23] {
+    // Query tabs run on the selected database: one restored without a destination selects its own.
+    let s24 = open(24);
+    ws.open_tabs(24, vec![t(24, Query, Some("mine"), None, "", "db.m.find()")]);
+    assert_eq!(nav.selected_db(&s24).as_deref(), Some("mine"));
+
+    for s in [&s21, &s22, &s23, &s24] {
         sessions.close_session(s);
+        for w in nav.snapshot().work().iter().filter(|w| &w.session == s).map(|w| w.id).collect::<Vec<_>>() {
+            nav.close_work(w);
+        }
     }
     if let Some(a) = before {
         nav.focus_session(&a);

@@ -12,6 +12,8 @@ export struct CsvColumnRow {
 export struct SqlTableRow {
     name: string,
     rows: string,
+    // INSERT rows or statements that cannot be read, so are not imported.
+    unreadable: int,
     cols: int,
     columns: string,
     checked: bool,
@@ -86,7 +88,6 @@ export global ImportUi {
     in property <bool> cancelled;
     in property <Msg> error;
     in property <Msg> metadata-error;
-    in property <bool> can-cancel;
 
     callback path-entered(string);
     callback browse();
@@ -135,6 +136,7 @@ export global ExportUi {
     in property <string> summary;
     in property <bool> has-picker;
     in-out property <string> format: "json";
+    in-out property <bool> mysql;
     in property <[PickRow]> items;
     in property <int> selected;
     in-out property <string> folder;

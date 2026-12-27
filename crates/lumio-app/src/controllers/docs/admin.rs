@@ -20,7 +20,7 @@ use lumio_domain::index_usage::{build_index_rows, data_days, parse_index_stats, 
 use lumio_domain::indexes::{build_index_keys, describe_keys, parse_index_list, validate_index_fields, IndexField};
 use lumio_domain::schema::infer_schema;
 use lumio_domain::stats::{format_bytes, format_count, format_percent, parse_coll_options, parse_coll_stats};
-use slint::{ComponentHandle, ModelRc, VecModel};
+use slint::{ComponentHandle, Model, ModelRc, VecModel};
 
 use super::gate::Request;
 use super::validator::{JsonProblem, ValidatorModel};
@@ -45,6 +45,10 @@ pub struct AdminState {
     search: Vec<SearchIndexRow>,
     /// Edit mode of the search editor: the index name.
     search_editing: Option<String>,
+    /// The collection options arrived: `validator_stored` is the real validator, not "not loaded yet".
+    pub(super) options_loaded: bool,
+    /// The stored level is "constraint" (MongoDB 9.0): the server refuses validator changes.
+    pub(super) constraint: bool,
     /// Stored validator text (what Save sends when it was not edited).
     validator_stored: Option<String>,
     /// The open validator editor.
@@ -88,6 +92,49 @@ fn info(key: &str, value: String) -> InfoRow {
     InfoRow { label: msg(key, &[]), value: value.into() }
 }
 
+/// The TTL typed in the create form (`None` when its box is off). An empty or invalid text is an
+/// error, never 0: that value makes the server delete every document whose date has passed.
+fn ttl_seconds(on: bool, text: &str) -> Result<Option<i64>, Msg> {
+    if !on {
+        return Ok(None);
+    }
+    text.trim().parse::<i32>().ok().filter(|n| *n >= 0).map(|n| Some(i64::from(n))).ok_or_else(|| msg("index_ttl_invalid", &[]))
+}
+
+/// Clears every field of the create-index form: an option left from an earlier index must not apply to the next.
+fn reset_create_form(ui: &AppWindow) {
+    let g = ui.global::<AdminUi>();
+    g.set_create_open(false);
+    g.set_create_error(Msg::default());
+    g.set_create_name("".into());
+    g.set_create_unique(false);
+    g.set_create_advanced(false);
+    g.set_create_sparse(false);
+    g.set_create_ttl_on(false);
+    g.set_create_ttl("".into());
+    g.set_create_partial("".into());
+    g.set_create_collation("".into());
+}
+
+const VALIDATION_LEVELS: &[&str] = &["off", "moderate", "strict"];
+const VALIDATION_ACTIONS: &[&str] = &["error", "warn"];
+
+/// The choices of a level / action list and the stored value's index (`default` when none is stored).
+/// A value of a newer server is added, so saving sends it back unchanged.
+fn choices(known: &[&str], stored: Option<&str>, default: &str) -> (Vec<String>, i32) {
+    let mut list: Vec<String> = known.iter().map(|s| s.to_string()).collect();
+    let value = stored.unwrap_or(default);
+    let at = list.iter().position(|v| v == value).unwrap_or_else(|| {
+        list.push(value.to_string());
+        list.len() - 1
+    });
+    (list, at as i32)
+}
+
+fn string_model(items: Vec<String>) -> ModelRc<slint::SharedString> {
+    ModelRc::new(VecModel::from(items.into_iter().map(Into::into).collect::<Vec<slint::SharedString>>()))
+}
+
 /// Validator JSON (pretty) from the `listCollections` options.
 fn pretty(json: &str) -> String {
     serde_json::from_str::<serde_json::Value>(json).ok().and_then(|v| serde_json::to_string_pretty(&v).ok()).unwrap_or_else(|| json.to_string())
@@ -100,6 +147,7 @@ impl Docs {
     /// what it shows.
     pub fn show_admin(self: &Arc<Self>, target: Option<(String, String, String, &'static str)>) {
         let Some((s, d, c, view)) = target else {
+            self.stash_validator();
             *lock(&self.admin) = None;
             return;
         };
@@ -118,9 +166,23 @@ impl Docs {
         }
     }
 
+    /// Keeps the open validator editor's unsaved work: "Edit validator" resumes it.
+    pub(super) fn stash_validator(&self) {
+        let open = self.b.ui.upgrade().is_some_and(|ui| ui.global::<AdminUi>().get_validator_open());
+        let st = lock(&self.admin);
+        let Some(st) = st.as_ref() else { return };
+        let key = (st.session.clone(), st.db.clone(), st.coll.clone());
+        match st.validator.as_ref().filter(|m| open && (m.dirty || m.json_error.is_some())) {
+            Some(m) => drop(lock(&self.validator_drafts).insert(key, m.clone())),
+            None if st.validator.is_some() => drop(lock(&self.validator_drafts).remove(&key)),
+            None => {}
+        }
+    }
+
     /// Starts the `view` pane of `db.coll` on `tab` (the view, or "search" = Indexes on its Search
     /// indexes tab, kept only on Atlas) and loads its data.
     fn open_view(self: &Arc<Self>, session: &str, db: &str, coll: &str, view: &'static str, tab: &str) {
+        self.stash_validator();
         *lock(&self.admin) = Some(AdminState {
             session: session.into(),
             db: db.into(),
@@ -132,6 +194,8 @@ impl Docs {
             fields: vec![(String::new(), false)],
             search: Vec::new(),
             search_editing: None,
+            options_loaded: false,
+            constraint: false,
             validator_stored: None,
             validator: None,
         });
@@ -141,8 +205,9 @@ impl Docs {
             g.set_tab(tab.into());
             g.set_loading(false);
             g.set_error(Msg::default());
-            g.set_create_open(false);
-            g.set_create_error(Msg::default());
+            reset_create_form(ui);
+            g.set_busy(false);
+            g.set_options_loaded(false);
             g.set_search_editor_open(false);
             g.set_search_loaded(false);
             g.set_validator_open(false);
@@ -244,6 +309,8 @@ impl Docs {
         let me = self.clone();
         g.on_create(move || me.create_index());
         let me = self.clone();
+        g.on_create_cancel(move || me.b.with_ui(|ui| me.close_create(ui)));
+        let me = self.clone();
         g.on_drop(move |i| me.request_drop(i.max(0) as usize));
         let me = self.clone();
         g.on_drop_anyway(move || {
@@ -291,11 +358,12 @@ impl Docs {
         g.on_edit_validator(move || {
             let error = {
                 let mut st = lock(&me.admin);
-                let Some(st) = st.as_mut() else { return };
-                let m = ValidatorModel::load(st.validator_stored.as_deref());
+                let Some(st) = st.as_mut().filter(|st| st.options_loaded) else { return };
+                let draft = lock(&me.validator_drafts).remove(&(st.session.clone(), st.db.clone(), st.coll.clone()));
+                let m = draft.unwrap_or_else(|| ValidatorModel::load(st.validator_stored.as_deref()));
                 let error = m.load_error.as_ref().map(|e| msg("validator_editor_load_error", &[e]));
                 st.validator = Some(m);
-                error
+                error.or_else(|| st.constraint.then(|| msg("validator_constraint_locked", &[])))
             };
             me.b.with_ui(|ui| {
                 let g = ui.global::<AdminUi>();
@@ -512,6 +580,23 @@ impl Docs {
         ui.global::<AdminUi>().set_create_fields(ModelRc::new(VecModel::from(rows)));
     }
 
+    fn close_create(&self, ui: &AppWindow) {
+        reset_create_form(ui);
+        if let Some(s) = lock(&self.admin).as_mut() {
+            s.fields = vec![(String::new(), false)];
+        }
+        self.push_fields(ui);
+    }
+
+    /// Error of a finished action: in its pane, or as a toast when another pane shows by now.
+    fn action_error(&self, ui: &AppWindow, seq: Option<u64>, m: Msg) {
+        if self.is_current(seq) {
+            self.admin_error(ui, m);
+        } else {
+            crate::controllers::toasts::push(ui, crate::ToastLevel::Error, m);
+        }
+    }
+
     fn create_index(self: &Arc<Self>) {
         let Some(ui) = self.b.ui.upgrade() else { return };
         let g = ui.global::<AdminUi>();
@@ -529,25 +614,28 @@ impl Docs {
         let name = opt(g.get_create_name());
         let partial = opt(g.get_create_partial());
         let collation = opt(g.get_create_collation());
-        let ttl = if g.get_create_ttl_on() { Some(g.get_create_ttl().trim().parse::<i64>().unwrap_or(0)) } else { None };
+        let ttl = match ttl_seconds(g.get_create_ttl_on(), &g.get_create_ttl()) {
+            Ok(t) => t,
+            Err(m) => return g.set_create_error(m),
+        };
         let (unique, sparse) = (g.get_create_unique(), g.get_create_sparse());
         g.set_busy(true);
         g.set_create_error(Msg::default());
         let core = self.b.core.clone();
         let me = self.clone();
+        let seq = self.pane_seq();
         self.b.run_busy(
             "common_running",
             async move { index::create_index(s, d, c, keys, unique, name, sparse, ttl, partial, collation, core.state::<AppState>()).await },
             move |ui, res| {
+                if !me.is_current(seq) {
+                    return res.err().into_iter().for_each(|e| me.action_error(ui, seq, error_msg(&e)));
+                }
                 let g = ui.global::<AdminUi>();
                 g.set_busy(false);
                 match res {
                     Ok(()) => {
-                        g.set_create_open(false);
-                        if let Some(s) = lock(&me.admin).as_mut() {
-                            s.fields = vec![(String::new(), false)];
-                        }
-                        me.push_fields(ui);
+                        me.close_create(ui);
                         me.refresh_indexes();
                     }
                     Err(e) => g.set_create_error(error_msg(&e)),
@@ -580,6 +668,7 @@ impl Docs {
         let target = DestructiveTarget { db: d.clone(), coll: Some(c.clone()), index: Some(name.clone()), ..Default::default() };
         let mut req = Request::new(DestructiveOp::DropIndex, target, self.env_of(&s));
         req.detail = format!("{name} · {d}.{c}");
+        let seq = self.pane_seq();
         let me = self.clone();
         self.gate.request(
             req,
@@ -587,8 +676,9 @@ impl Docs {
                 let core = me.b.core.clone();
                 let me2 = me.clone();
                 me.b.run_busy("common_running", async move { index::drop_index(s, d, c, name, core.state::<AppState>()).await }, move |ui, res| match res {
-                    Ok(()) => me2.refresh_indexes(),
-                    Err(e) => me2.admin_error(ui, error_msg(&e)),
+                    Ok(()) if me2.is_current(seq) => me2.refresh_indexes(),
+                    Ok(()) => {}
+                    Err(e) => me2.action_error(ui, seq, error_msg(&e)),
                 });
             }),
         );
@@ -607,9 +697,11 @@ impl Docs {
         let Some((s, d, c)) = self.target() else { return };
         let core = self.b.core.clone();
         let me = self.clone();
+        let seq = self.pane_seq();
         self.b.run_busy("common_running", async move { index::set_index_hidden(s, d, c, name, hidden, core.state::<AppState>()).await }, move |ui, res| match res {
-            Ok(()) => me.refresh_indexes(),
-            Err(e) => me.admin_error(ui, error_msg(&e)),
+            Ok(()) if me.is_current(seq) => me.refresh_indexes(),
+            Ok(()) => {}
+            Err(e) => me.action_error(ui, seq, error_msg(&e)),
         });
     }
 
@@ -714,6 +806,7 @@ impl Docs {
         let name = editing.clone().or_else(|| Some(g.get_search_name().trim().to_string()).filter(|n| !n.is_empty()));
         let target = DestructiveTarget { db: d.clone(), coll: Some(c.clone()), index: name.clone(), ..Default::default() };
         let req = Request::new(DestructiveOp::SearchIndexWrite, target, self.env_of(&s));
+        let seq = self.pane_seq();
         let me = self.clone();
         self.gate.request(
             req,
@@ -733,6 +826,9 @@ impl Docs {
                         }
                     },
                     move |ui, res| {
+                        if !me2.is_current(seq) {
+                            return res.err().into_iter().for_each(|e| me2.action_error(ui, seq, error_msg(&e)));
+                        }
                         let g = ui.global::<AdminUi>();
                         g.set_busy(false);
                         match res {
@@ -753,6 +849,7 @@ impl Docs {
         let Some(name) = lock(&self.admin).as_ref().and_then(|st| st.search.get(i)).map(|r| r.name.clone()) else { return };
         let target = DestructiveTarget { db: d.clone(), coll: Some(c.clone()), index: Some(name.clone()), ..Default::default() };
         let req = Request::new(DestructiveOp::DropIndex, target, self.env_of(&s));
+        let seq = self.pane_seq();
         let me = self.clone();
         self.gate.request(
             req,
@@ -760,8 +857,9 @@ impl Docs {
                 let core = me.b.core.clone();
                 let me2 = me.clone();
                 me.b.run(async move { search_index::drop_search_index(s, d, c, name, core.state::<AppState>()).await }, move |ui, res| match res {
-                    Ok(()) => me2.load_search(),
-                    Err(e) => me2.admin_error(ui, error_msg(&e)),
+                    Ok(()) if me2.is_current(seq) => me2.load_search(),
+                    Ok(()) => {}
+                    Err(e) => me2.action_error(ui, seq, error_msg(&e)),
                 });
             }),
         );
@@ -817,7 +915,14 @@ impl Docs {
     fn load_info(self: &Arc<Self>) {
         let Some((s, d, c)) = self.target() else { return };
         let seq = self.pane_seq();
-        self.b.with_ui(|ui| ui.global::<AdminUi>().set_loading(true));
+        if let Some(st) = lock(&self.admin).as_mut() {
+            st.options_loaded = false;
+        }
+        self.b.with_ui(|ui| {
+            let g = ui.global::<AdminUi>();
+            g.set_loading(true);
+            g.set_options_loaded(false);
+        });
         let core = self.b.core.clone();
         let me = self.clone();
         self.b.run(
@@ -865,20 +970,29 @@ impl Docs {
                         g.set_options(ModelRc::new(VecModel::from(rows)));
                         g.set_validator_json(o.validator_json.as_deref().map(pretty).unwrap_or_default().into());
                         g.set_raw_options(if o.raw_json == "{}" { String::new() } else { pretty(&o.raw_json) }.into());
-                        g.set_validator_level(match o.validation_level.as_deref() {
-                            Some("off") => 0,
-                            Some("moderate") => 1,
-                            _ => 2,
-                        });
-                        g.set_validator_action(i32::from(o.validation_action.as_deref() == Some("warn")));
-                        if let Some(st) = lock(&me.admin).as_mut() {
-                            st.validator_stored = o.validator_json;
-                        }
+                        me.options_loaded(ui, o.validation_level.as_deref(), o.validation_action.as_deref(), o.validator_json);
                     }
                     Err(m) => me.admin_error(ui, m),
                 }
             },
         );
+    }
+
+    /// The stored validator, level and action arrived: only now can they be edited.
+    pub(super) fn options_loaded(&self, ui: &AppWindow, level: Option<&str>, action: Option<&str>, validator: Option<String>) {
+        let g = ui.global::<AdminUi>();
+        let (levels, at) = choices(VALIDATION_LEVELS, level, "strict");
+        g.set_validator_levels(string_model(levels));
+        g.set_validator_level(at);
+        let (actions, at) = choices(VALIDATION_ACTIONS, action, "error");
+        g.set_validator_actions(string_model(actions));
+        g.set_validator_action(at);
+        if let Some(st) = lock(&self.admin).as_mut() {
+            st.options_loaded = true;
+            st.constraint = level == Some("constraint");
+            st.validator_stored = validator;
+        }
+        g.set_options_loaded(true);
     }
 
     /// Pushes the open validator editor: tree rows, flags and the JSON text; with `props`, also the
@@ -898,7 +1012,7 @@ impl Docs {
         g.set_v_rows(ModelRc::new(VecModel::from(rows)));
         g.set_v_selected(selected);
         g.set_v_locked(m.locked);
-        g.set_v_blocked(m.load_error.is_some());
+        g.set_v_blocked(m.load_error.is_some() || st.as_ref().is_some_and(|s| s.constraint));
         if g.get_validator_text() != m.json_text.as_str() {
             g.set_validator_text(m.json_text.as_str().into());
         }
@@ -1067,16 +1181,22 @@ impl Docs {
 
     fn validator_save(self: &Arc<Self>) {
         let Some(ui) = self.b.ui.upgrade() else { return };
+        // Without the stored options, Save would replace a validator the user never saw.
+        if !lock(&self.admin).as_ref().is_some_and(|st| st.options_loaded && !st.constraint) {
+            return;
+        }
         let Some(v) = self.validator_value(&ui) else { return };
         let Some((s, d, c)) = self.target() else { return };
         let g = ui.global::<AdminUi>();
         // An unchanged validator is sent byte-identical (only the level / action changed).
         let json = lock(&self.admin).as_ref().and_then(|st| st.validator.as_ref()).and_then(ValidatorModel::save_json).unwrap_or_else(|| v.to_string());
-        let level = ["off", "moderate", "strict"].get(g.get_validator_level().max(0) as usize).copied().unwrap_or("strict").to_string();
-        let action = if g.get_validator_action() == 1 { "warn" } else { "error" }.to_string();
+        let picked = |list: ModelRc<slint::SharedString>, i: i32| usize::try_from(i).ok().and_then(|i| list.row_data(i)).map(String::from);
+        let Some(level) = picked(g.get_validator_levels(), g.get_validator_level()) else { return };
+        let Some(action) = picked(g.get_validator_actions(), g.get_validator_action()) else { return };
         let target = DestructiveTarget { db: d.clone(), coll: Some(c.clone()), ..Default::default() };
         let mut req = Request::new(DestructiveOp::SetValidator, target, self.env_of(&s));
         req.undoable = true;
+        let seq = self.pane_seq();
         let me = self.clone();
         self.gate.request(
             req,
@@ -1084,7 +1204,14 @@ impl Docs {
                 ui.global::<AdminUi>().set_busy(true);
                 let core = me.b.core.clone();
                 let me2 = me.clone();
+                let key = (s.clone(), d.clone(), c.clone());
                 me.b.run(async move { admin::set_collection_validator(s, d, c, json, level, action, core.state::<AppState>()).await }, move |ui, res| {
+                    if res.is_ok() {
+                        lock(&me2.validator_drafts).remove(&key);
+                    }
+                    if !me2.is_current(seq) {
+                        return res.err().into_iter().for_each(|e| me2.action_error(ui, seq, error_msg(&e)));
+                    }
                     let g = ui.global::<AdminUi>();
                     g.set_busy(false);
                     match res {
@@ -1097,5 +1224,28 @@ impl Docs {
                 });
             }),
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_ttl_is_only_sent_when_typed_as_a_whole_number() {
+        assert_eq!(ttl_seconds(false, "60").unwrap(), None);
+        assert_eq!(ttl_seconds(true, " 3600 ").unwrap(), Some(3600));
+        assert_eq!(ttl_seconds(true, "0").unwrap(), Some(0), "typed on purpose");
+        for bad in ["", " ", "abc", "1.5", "-1", "1h", "99999999999"] {
+            assert_eq!(ttl_seconds(true, bad).unwrap_err().key, "index_ttl_invalid", "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn unknown_levels_and_actions_are_kept() {
+        assert_eq!(choices(VALIDATION_LEVELS, None, "strict").1, 2);
+        assert_eq!(choices(VALIDATION_LEVELS, Some("moderate"), "strict").1, 1);
+        let (list, at) = choices(VALIDATION_ACTIONS, Some("errorAndLog"), "error");
+        assert_eq!(list[at as usize], "errorAndLog");
     }
 }

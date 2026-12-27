@@ -56,13 +56,22 @@ impl QueryTabs {
     /// The session switch gate (0.6.0 `guardSessionSwitch`), then the confirm gates of
     /// `scriptRun.run`, then the run.
     pub fn request_run(self: &Arc<Self>, id: u64, script: String, intended: Option<String>) {
-        let Some(session) = self.with_tab(id, |t| t.session.clone()) else { return };
+        let Some((session, running)) = self.with_tab(id, |t| (t.session.clone(), t.running)) else { return };
+        // One run per tab: a second one would be out of reach of Stop.
+        if running {
+            return;
+        }
         if self.gate_switch(id, intended, script.clone(), false) {
             return;
         }
         let db = self.current_db(id);
         if !db.is_empty() {
             self.with_tab(id, |t| t.db = db.clone());
+        }
+        // A tab outlives its session: say so rather than ask for a database.
+        if db.is_empty() && self.nav().is_some_and(|n| !n.session_open(&session)) {
+            self.with_tab(id, |t| t.error = Some(Text::key("app_query_session_closed")));
+            return self.refresh();
         }
         if db.is_empty() {
             self.with_tab(id, |t| t.error = Some(Text::key("query_tab_select_db_first")));
@@ -115,6 +124,12 @@ impl QueryTabs {
         // Explain works on the tab on screen: refused if the asking tab is no longer shown.
         if p.explain && self.active_id() != Some(p.tab) {
             self.with_tab(p.tab, |t| t.explain.after_run = false);
+            return self.refresh();
+        }
+        // An unsaved document of the old server cannot be saved after the switch.
+        if self.draft_unsaved(p.tab) {
+            self.with_tab(p.tab, |t| t.explain.after_run = false);
+            self.b.with_ui(|ui| crate::controllers::toasts::push(ui, crate::ToastLevel::Error, crate::msg::msg("peek_still_editing", &[])));
             return self.refresh();
         }
         self.rebind_session(p.tab, &p.to);
@@ -186,25 +201,17 @@ impl QueryTabs {
         });
     }
 
-    /// Resets the tab for a fresh run; returns its generation.
+    /// Resets the tab for a fresh run; returns its generation (`None`: no such tab, or it is still running).
     pub(super) fn begin_run(self: &Arc<Self>, id: u64) -> Option<u64> {
         let gen = self.with_tab(id, |t| {
-            t.gen += 1;
+            if t.running {
+                return None;
+            }
             t.running = true;
-            t.page_loading = None;
-            t.preview_loading = false;
             t.cancel = Arc::default();
-            t.error = None;
-            t.console.clear();
-            t.expanded.clear();
-            t.result = ResultSnapshot::default();
-            t.ack = None;
-            t.preview_stash = None;
-            t.preview = None;
-            let after = t.explain.after_run;
-            t.explain = ExplainState { after_run: after, ..Default::default() };
-            t.gen
-        })?;
+            t.clear_results();
+            Some(t.gen)
+        })??;
         grid::set_rows::<&str>(id, &[], 0);
         self.refresh();
         Some(gen)
@@ -224,6 +231,7 @@ impl QueryTabs {
             t.ack = None;
             t.preview_stash = None;
             t.preview = None;
+            t.preview_error = None;
             rows_for_grid = Some((Vec::new(), 0));
             match done.outcome {
                 Err(e) => t.error = Some(e),
@@ -300,7 +308,7 @@ impl QueryTabs {
         }
         self.record_history(id, db, script, done.elapsed_ms);
         if explain_now {
-            self.start_explain();
+            self.start_explain(id);
         }
         self.refresh();
     }

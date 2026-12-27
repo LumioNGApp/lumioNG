@@ -22,7 +22,7 @@ use super::collection_tabs::CollectionTabs;
 use super::nav::Page;
 use super::toasts;
 use crate::bridge::{lock, Bridge};
-use crate::conn_form::ConnectRequest;
+use crate::conn_form::{saved_request, target, ConnectRequest};
 use crate::health::{after_ping, backoff, ping_timer_needed, Status, PING_INTERVAL};
 use crate::msg::{error_msg, msg};
 use crate::{AppWindow, Msg, NsRow, SessionsUi, ToastLevel};
@@ -42,6 +42,8 @@ pub struct Session {
     pub expanded: HashSet<String>,
     /// When the session last connected (status bar "Connected: …").
     pub connected_at: Option<Instant>,
+    /// The newest connect: results of older ones are ignored.
+    attempt: u64,
 }
 
 /// One sidebar row, before it becomes a Slint `NsRow`.
@@ -115,6 +117,7 @@ struct HealthState {
 struct State {
     sessions: Vec<Session>,
     adhoc_seq: u64,
+    connect_seq: u64,
     query: String,
     rows: Vec<Row>,
     pending_close: Option<String>,
@@ -150,6 +153,8 @@ pub struct SessionInfo {
     /// Contains credentials: mask before showing.
     pub uri: String,
     pub conn_id: Option<u32>,
+    /// "off" | "read" | "write": what MCP clients may do with this session.
+    pub mcp_access: String,
     pub live: bool,
 }
 
@@ -163,8 +168,35 @@ impl SessionInfo {
             read_only: s.req.read_only,
             uri: s.req.uri.clone(),
             conn_id: s.req.conn_id,
+            mcp_access: s.req.mcp_access.clone(),
             live: s.status.is_live(),
         }
+    }
+}
+
+/// The settings of a connection an open session follows when the connection is edited.
+struct Access<'a> {
+    environment: &'a str,
+    read_only: bool,
+    color: &'a str,
+    mcp_access: &'a str,
+}
+
+impl<'a> Access<'a> {
+    fn of(r: &'a ConnectRequest) -> Access<'a> {
+        Access { environment: &r.environment, read_only: r.read_only, color: &r.color, mcp_access: &r.mcp_access }
+    }
+
+    /// True when the core must be told (environment or read-only changed on a live session).
+    fn apply(&self, s: &mut Session) -> bool {
+        let changed = s.req.environment != self.environment || s.req.read_only != self.read_only;
+        s.req.environment = self.environment.to_string();
+        s.req.read_only = self.read_only;
+        s.req.mcp_access = self.mcp_access.to_string();
+        if !self.color.is_empty() {
+            s.color = self.color.to_string();
+        }
+        changed && s.status.is_live()
     }
 }
 
@@ -191,7 +223,7 @@ fn record_reconnect(st: &mut State, sid: &str, ok: bool, now: Instant) {
     if ok {
         st.health.lost.remove(sid);
         st.health.failures.remove(sid);
-    } else if st.sessions.iter().any(|s| s.id == sid) {
+    } else if st.sessions.iter().any(|s| s.id == sid && !s.status.is_live()) {
         let attempts = st.health.lost.get(sid).map(|(a, _)| *a).unwrap_or(0);
         st.health.lost.insert(sid.to_string(), (attempts + 1, now + backoff(attempts)));
     }
@@ -304,7 +336,16 @@ impl Sessions {
     /// Opens a session for `req`, or focuses the one already open for the same saved connection.
     /// `done(ui, ok)` runs once the connect finished (at once for an existing session).
     pub fn focus_or_open(self: &Arc<Self>, req: ConnectRequest, done: impl FnOnce(&AppWindow, bool) + Send + 'static) {
-        let opened = {
+        enum Open {
+            New,
+            /// Open already; the core must be told when its permissions changed.
+            Focus { meta: bool },
+            /// Failed before: tried again with the new settings.
+            Retry,
+            /// Open on another server than the edited connection names.
+            Elsewhere,
+        }
+        let (id, opened) = {
             let mut st = lock(&self.st);
             let id = match req.conn_id {
                 Some(c) => saved_session_id(c),
@@ -314,17 +355,14 @@ impl Sessions {
                 }
             };
             if let Some(s) = st.sessions.iter_mut().find(|s| s.id == id) {
-                // The saved connection may have been relabelled (environment / colour) since it was opened.
-                let env_changed = req.environment != s.req.environment;
-                if env_changed {
-                    s.req.environment = req.environment.clone();
+                // The saved connection may have been edited since it was opened.
+                if target(&s.req) != target(&req) && (s.status != Status::Error || s.connected_at.is_some()) {
+                    (id, Open::Elsewhere)
+                } else {
+                    let meta = Access::of(&req).apply(s);
+                    s.req = req;
+                    (id, if s.status == Status::Error { Open::Retry } else { Open::Focus { meta } })
                 }
-                if !req.color.is_empty() && req.color != s.color {
-                    s.color = req.color.clone();
-                }
-                s.req.mcp_access = req.mcp_access.clone();
-                let meta = (env_changed && s.status.is_live()).then(|| (s.id.clone(), s.label.clone(), req.environment.clone()));
-                Err((id, meta))
             } else {
                 let label = if req.conn_id.is_some() { req.label.clone() } else { adhoc_label(st.adhoc_seq) };
                 let color = if req.color.is_empty() {
@@ -344,38 +382,82 @@ impl Sessions {
                     collapsed: false,
                     expanded: HashSet::new(),
                     connected_at: None,
+                    attempt: 0,
                 });
-                Ok(id)
+                (id, Open::New)
             }
         };
+        if let Some(nav) = self.nav() {
+            nav.session_opened(&id, !matches!(opened, Open::New));
+        }
         match opened {
-            Ok(id) => {
-                if let Some(nav) = self.nav() {
-                    nav.session_opened(&id, false);
-                }
+            Open::New => {
                 self.b.with_ui(|ui| self.push(ui));
                 self.perform_connect(id, Box::new(done));
             }
-            Err((id, meta)) => {
-                if let Some(nav) = self.nav() {
-                    nav.session_opened(&id, true);
-                }
-                if let Some((id, label, env)) = meta {
-                    let core = self.b.core.clone();
-                    self.b.run(async move { connection::set_session_meta(id, label, env, core.state::<AppState>()).await }, |_, _| {});
+            Open::Retry => {
+                self.forget_lost(&id);
+                self.reconnect(&id, done);
+            }
+            Open::Focus { meta } => {
+                if meta {
+                    self.push_meta(&id);
                 }
                 self.b.with_ui(|ui| {
                     self.push(ui);
                     done(ui, true);
                 });
             }
+            Open::Elsewhere => self.b.with_ui(|ui| {
+                self.warn_elsewhere(ui, &id);
+                self.push(ui);
+                done(ui, true);
+            }),
         }
+    }
+
+    fn warn_elsewhere(&self, ui: &AppWindow, id: &str) {
+        let label = lock(&self.st).sessions.iter().find(|s| s.id == id).map(|s| s.label.clone()).unwrap_or_default();
+        toasts::push(ui, ToastLevel::Error, msg("session_other_server", &[&label]));
+    }
+
+    /// A saved connection was edited: its open session, if any, follows at once (environment,
+    /// read-only, colour, MCP access), unless it now names another server than the open one.
+    pub fn saved_changed(self: &Arc<Self>, c: &lumio_core::registry::SavedConnection) {
+        let id = saved_session_id(c.id);
+        let edited = saved_request(c).ok().map(|r| target(&r));
+        let changed = {
+            let mut st = lock(&self.st);
+            let Some(s) = st.sessions.iter_mut().find(|s| s.id == id) else { return };
+            if edited.is_some_and(|t| t != target(&s.req)) {
+                drop(st);
+                return self.b.with_ui(|ui| self.warn_elsewhere(ui, &id));
+            }
+            Access { environment: &c.environment, read_only: c.read_only, color: &c.color, mcp_access: &c.mcp_access }.apply(s)
+        };
+        if changed {
+            self.push_meta(&id);
+        }
+        self.b.with_ui(|ui| self.push(ui));
+    }
+
+    /// Sends the session's label, environment and read-only flag to the core, which enforces them.
+    fn push_meta(&self, id: &str) {
+        let Some((label, env, read_only)) = lock(&self.st).sessions.iter().find(|s| s.id == id).map(|s| (s.label.clone(), s.req.environment.clone(), s.req.read_only)) else { return };
+        let (core, id) = (self.b.core.clone(), id.to_string());
+        self.b.run(async move { connection::set_session_meta(id, label, env, read_only, core.state::<AppState>()).await }, |_, _| {});
     }
 
     /// Shared connect flow of a new session and a reconnect.
     fn perform_connect(self: &Arc<Self>, id: String, done: Done) {
-        let Some(req) = lock(&self.st).sessions.iter().find(|s| s.id == id).map(|s| (s.req.clone(), s.label.clone())) else { return };
-        let (req, label) = req;
+        let (req, label, attempt) = {
+            let mut st = lock(&self.st);
+            st.connect_seq += 1;
+            let attempt = st.connect_seq;
+            let Some(s) = st.sessions.iter_mut().find(|s| s.id == id) else { return };
+            s.attempt = attempt;
+            (s.req.clone(), s.label.clone(), attempt)
+        };
         self.b.with_ui(|ui| ui.set_status(msg("session_manager_btn_connecting", &[])));
         let core = self.b.core.clone();
         let me = self.clone();
@@ -402,7 +484,11 @@ impl Sessions {
             move |ui, res| {
                 let conn_id = {
                     let mut st = lock(&me.st);
-                    let Some(s) = st.sessions.iter_mut().find(|s| s.id == id) else { return }; // closed meanwhile
+                    let Some(s) = st.sessions.iter_mut().find(|s| s.id == id && s.attempt == attempt) else {
+                        // Closed or connected again meanwhile: the core dropped this connection.
+                        drop(st);
+                        return done(ui, false);
+                    };
                     match res {
                         Ok(tree) => {
                             s.status = Status::Connected;
@@ -414,8 +500,11 @@ impl Sessions {
                                 }
                                 Err(e) => s.tree_error = Some(error_msg(&e)),
                             }
+                            let conn_id = s.req.conn_id;
+                            st.health.lost.remove(&id);
+                            st.health.failures.remove(&id);
                             ui.set_status(msg("namespace_panel_status_connected", &[]));
-                            Ok(s.req.conn_id)
+                            Ok(conn_id)
                         }
                         Err(e) => {
                             s.status = Status::Error;
@@ -425,6 +514,7 @@ impl Sessions {
                 };
                 me.push(ui);
                 if conn_id.is_ok() {
+                    me.push_meta(&id); // the connection may have been edited while it connected
                     if let Some(nav) = me.nav() {
                         nav.session_connected(&id);
                     }
@@ -797,10 +887,12 @@ impl Sessions {
             t
         };
         let pending = self.tabs.pending_count_of(&target.0) as i32;
+        let unsaved = (self.nav().map_or(0, |n| n.unsaved_of(&target.0)) + self.tabs.unsaved_drafts(Some(&target.0))) as i32;
         self.b.with_ui(|ui| {
             let g = ui.global::<SessionsUi>();
             g.set_confirm_label(target.1.into());
             g.set_confirm_pending(pending);
+            g.set_confirm_unsaved(unsaved);
             g.set_confirm_open(true);
         });
     }
@@ -813,7 +905,7 @@ impl Sessions {
         }
     }
 
-    /// Closes session `id`: its work tabs are released (`Nav::session_closed`), then its cached Data view.
+    /// Closes session `id`: its work tabs but the queries are released (`Nav::session_closed`), then its cached Data view.
     pub fn close_session(self: &Arc<Self>, id: &str) {
         {
             let mut st = lock(&self.st);
@@ -1015,7 +1107,22 @@ mod tests {
             collapsed: false,
             expanded: HashSet::new(),
             connected_at: None,
+            attempt: 0,
         }
+    }
+
+    #[test]
+    fn a_target_ignores_credentials_and_options_but_not_the_server() {
+        let uri = |u: &str| target(&ConnectRequest { uri: u.into(), ..req() });
+        assert_eq!(uri("mongodb://u:p@a:1,b:2/db?x=1"), uri("mongodb://a:1,b:2/?y=2"));
+        assert_ne!(uri("mongodb://a:1/"), uri("mongodb://b:1/"));
+        assert_ne!(uri("mongodb://a/"), uri("mongodb+srv://a/"));
+        assert_ne!(uri("mongodb://a/?proxyHost=x"), uri("mongodb://a/"));
+        let ssh = |host: &str| {
+            let s = serde_json::json!({ "enabled": true, "host": host, "port": 22, "user": "", "authMethod": "password", "password": "", "privateKeyPath": "", "passphrase": "" });
+            target(&ConnectRequest { ssh: serde_json::from_value(s).unwrap(), ..req() })
+        };
+        assert_ne!(ssh("x"), ssh("y"));
     }
 
     #[test]

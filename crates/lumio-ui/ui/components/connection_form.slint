@@ -511,7 +511,7 @@ export component ConnectionForm inherits VerticalLayout {
                 }
                 if (ConnUi.form.tls || root.tls-forced) && root.tunneled: FormRow {
                     label: "";
-                    Notice { text: @tr("conn_tls_tunnel_hostname_hint" => "TLS is on while the connection goes through an SSH tunnel or HTTP proxy: the server is reached as 127.0.0.1, so certificate hostname verification fails unless you add tlsAllowInvalidHostnames=true to the extra options."); }
+                    Notice { text: @tr("conn_tls_tunnel_hostname_hint" => "TLS is on while the connection goes through an SSH tunnel or HTTP proxy: the server is reached as 127.0.0.1, so checking the certificate's host name fails. If you trust the tunnel, add tlsAllowInvalidCertificates=true to the extra options: it turns off all certificate checks."); }
                 }
 
                 FormRow {

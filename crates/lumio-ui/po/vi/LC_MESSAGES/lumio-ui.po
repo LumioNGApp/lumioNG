@@ -338,7 +338,7 @@ msgstr "Đã xuất nhật ký kiểm toán ({0} dòng)."
 
 msgctxt "audit_intro"
 msgid "Every write made through LumioNG (grid, console, imports, MCP) on the audited environments is appended to a tamper-evident log on this computer. Filters are stored with string values hidden; no document data is recorded."
-msgstr "Mọi thao tác ghi qua LumioNG (lưới, console, nhập dữ liệu, MCP) trên các môi trường được kiểm toán được ghi nối tiếp vào một nhật ký chống sửa đổi trên máy này. Bộ lọc được lưu với giá trị chuỗi bị ẩn; không ghi dữ liệu tài liệu."
+msgstr "Mọi thao tác ghi qua LumioNG (lưới, console, nhập dữ liệu, MCP) trên các môi trường được kiểm toán được ghi nối tiếp vào một nhật ký chống sửa đổi trên máy này. Bộ lọc được lưu với giá trị chuỗi bị ẩn; không ghi dữ liệu document."
 
 msgctxt "audit_loading"
 msgid "Loading…"
@@ -504,12 +504,12 @@ msgstr "Ẩn"
 #. {0} = count
 msgctxt "builder_docs"
 msgid "{0} docs"
-msgstr "{0} tài liệu"
+msgstr "{0} document"
 
 #. {0} = count
 msgctxt "builder_docs_one"
 msgid "{0} doc"
-msgstr "{0} tài liệu"
+msgstr "{0} document"
 
 msgctxt "builder_duplicate"
 msgid "Duplicate stage"
@@ -535,6 +535,10 @@ msgctxt "builder_explain"
 msgid "Explain"
 msgstr "Explain"
 
+msgctxt "builder_fill_in"
+msgid "Fill in the empty names to run and preview from here."
+msgstr "Điền các tên còn trống để chạy và xem trước từ đây."
+
 msgctxt "builder_group_add_by"
 msgid "+ field"
 msgstr "+ field"
@@ -545,7 +549,7 @@ msgstr "+ phép tính"
 
 msgctxt "builder_group_all"
 msgid "All documents"
-msgstr "Tất cả tài liệu"
+msgstr "Tất cả document"
 
 msgctxt "builder_group_by"
 msgid "Group by"
@@ -602,6 +606,10 @@ msgstr "Lên"
 msgctxt "builder_next"
 msgid "Next?"
 msgstr "Tiếp theo?"
+
+msgctxt "builder_not_applied"
+msgid "Not in the script yet: fill in every row, each with its own name."
+msgstr "Chưa đưa vào script: hãy điền đủ các dòng, mỗi dòng một tên riêng."
 
 msgctxt "builder_number"
 msgid "Number"
@@ -738,7 +746,7 @@ msgstr "Bỏ các field"
 
 msgctxt "builder_unwind_keep"
 msgid "Keep documents with an empty or missing array"
-msgstr "Giữ tài liệu có mảng rỗng hoặc thiếu"
+msgstr "Giữ document có mảng rỗng hoặc thiếu"
 
 msgctxt "builder_unwind_path"
 msgid "Array field"
@@ -749,8 +757,8 @@ msgid "The joined field has no index in the other collection — this can be slo
 msgstr "Field nối không có index ở collection kia — có thể chậm."
 
 msgctxt "builder_warn_match_after_reshape"
-msgid "$match after a reshaping stage can't use an index — move it earlier if you can."
-msgstr "$match đặt sau stage biến đổi dữ liệu sẽ không dùng được index — nên đưa lên trước."
+msgid "$match after a reshaping stage may not be able to use an index — move it earlier if you can."
+msgstr "$match đặt sau stage biến đổi dữ liệu có thể không dùng được index — nên đưa lên trước."
 
 msgctxt "builder_warn_sort_after_limit"
 msgid "$sort after $limit only orders the documents that survived the limit — sort first if you want the top ones."
@@ -762,7 +770,7 @@ msgstr "Stage này ghi dữ liệu — xem trước và đếm dừng trước n
 
 msgctxt "builder_warn_zero_docs"
 msgid "No documents pass this step — check its conditions."
-msgstr "Không tài liệu nào qua được bước này — kiểm tra điều kiện."
+msgstr "Không document nào qua được bước này — kiểm tra điều kiện."
 
 msgctxt "bulk_dialog_applied_filter"
 msgid "Applied filter:"
@@ -990,7 +998,7 @@ msgstr "Ghim"
 #. {0} = pct
 msgctxt "chips_presence"
 msgid "in {0}% of documents"
-msgstr "có ở {0}% tài liệu"
+msgstr "có ở {0}% document"
 
 msgctxt "chips_quick_invalid"
 msgid "Couldn't read that — try status:shipped or total>100"
@@ -1022,7 +1030,7 @@ msgstr "cách nhau bởi dấu phẩy"
 
 msgctxt "chips_zero"
 msgid "No documents match"
-msgstr "Không tài liệu nào khớp"
+msgstr "Không document nào khớp"
 
 msgctxt "cmd_close_tab"
 msgid "Close tab"
@@ -1690,6 +1698,11 @@ msgctxt "conn_copy_uri_password"
 msgid "Copy URI with password"
 msgstr "Sao chép URI kèm mật khẩu"
 
+#. {0} = label
+msgctxt "conn_delete_message"
+msgid "Delete saved connection \"{0}\"? Its stored passwords and encryption settings go too: a master key kept only here is lost for good. No data on the server is removed."
+msgstr "Xóa kết nối đã lưu \"{0}\"? Mật khẩu và thiết lập mã hóa đã lưu cũng bị xóa: khóa chính chỉ lưu ở đây sẽ mất hẳn. Dữ liệu trên máy chủ không bị xóa."
+
 msgctxt "conn_empty_paste"
 msgid "Paste a connection string to get started"
 msgstr "Dán một chuỗi kết nối để bắt đầu"
@@ -1790,6 +1803,10 @@ msgctxt "conn_secret_file"
 msgid "System keychain unavailable — saved passwords are kept obfuscated in the settings file"
 msgstr "Không dùng được keychain hệ thống — mật khẩu được lưu dạng làm rối trong file cấu hình"
 
+msgctxt "conn_secret_in_options"
+msgid "The extra options are stored as plain text. Enter passwords and tokens in their own fields."
+msgstr "Tùy chọn bổ sung được lưu dạng chữ thường. Hãy nhập mật khẩu và token vào đúng ô của chúng."
+
 msgctxt "conn_secret_keychain"
 msgid "Saved passwords are kept in the system keychain"
 msgstr "Mật khẩu đã lưu được giữ trong keychain của hệ thống"
@@ -1800,8 +1817,8 @@ msgid "A saved secret of this connection cannot be read ({0}). Enter it again an
 msgstr "Không đọc được một bí mật đã lưu của kết nối này ({0}). Hãy nhập lại và lưu."
 
 msgctxt "conn_tls_tunnel_hostname_hint"
-msgid "TLS is on while the connection goes through an SSH tunnel or HTTP proxy: the server is reached as 127.0.0.1, so certificate hostname verification fails unless you add tlsAllowInvalidHostnames=true to the extra options."
-msgstr "TLS đang bật khi kết nối qua SSH tunnel hoặc proxy HTTP: máy chủ được truy cập qua 127.0.0.1 nên việc kiểm tra tên host của chứng chỉ sẽ thất bại, trừ khi bạn thêm tlsAllowInvalidHostnames=true vào tùy chọn bổ sung."
+msgid "TLS is on while the connection goes through an SSH tunnel or HTTP proxy: the server is reached as 127.0.0.1, so checking the certificate's host name fails. If you trust the tunnel, add tlsAllowInvalidCertificates=true to the extra options: it turns off all certificate checks."
+msgstr "TLS đang bật khi kết nối qua SSH tunnel hoặc proxy HTTP: máy chủ được truy cập qua 127.0.0.1 nên việc kiểm tra tên host của chứng chỉ sẽ thất bại. Nếu bạn tin tưởng tunnel này, hãy thêm tlsAllowInvalidCertificates=true vào tùy chọn bổ sung: tùy chọn này tắt mọi kiểm tra chứng chỉ."
 
 msgctxt "conn_uri_copied"
 msgid "Connection string copied"
@@ -2098,7 +2115,7 @@ msgstr "Không giải mã được: {0}. Các trường mã hóa được hiển
 
 msgctxt "csfle_duplicate_failed"
 msgid "Could not read the encrypted source document, so it was not duplicated."
-msgstr "Không đọc được tài liệu nguồn đã mã hóa nên chưa nhân bản."
+msgstr "Không đọc được document nguồn đã mã hóa nên chưa nhân bản."
 
 msgctxt "csfle_edit_warning"
 msgid "Encrypted fields are shown decrypted. Saving writes them back as plain text unless you encrypt them again with \"Encrypt with key…\"."
@@ -2463,7 +2480,7 @@ msgstr "Đã chọn {0}"
 #. {0} = collections, {1} = objects, {2} = data, {3} = storage
 msgctxt "db_collections_summary"
 msgid "{0} collections · {1} objects · {2} data · {3} storage"
-msgstr "{0} collection · {1} tài liệu · {2} dữ liệu · {3} lưu trữ"
+msgstr "{0} collection · {1} document · {2} dữ liệu · {3} lưu trữ"
 
 msgctxt "dbdiag_analyze"
 msgid "Analyze"
@@ -2622,6 +2639,10 @@ msgctxt "dbidx_title"
 msgid "Unused and rarely used indexes"
 msgstr "Index không dùng hoặc ít dùng"
 
+msgctxt "delete_no_copy"
+msgid "No copy could be kept for undo, so nothing was deleted yet. Confirm again to delete for good."
+msgstr "Không lưu được bản sao để hoàn tác nên chưa xóa gì. Xác nhận lần nữa để xóa hẳn."
+
 msgctxt "density_comfortable"
 msgid "Comfortable"
 msgstr "Vừa"
@@ -2641,16 +2662,16 @@ msgstr "Tạo khóa"
 #. {0} = count
 msgctxt "destructive_action_deleteMany"
 msgid "Delete {0} documents"
-msgstr "Xoá {0} tài liệu"
+msgstr "Xoá {0} document"
 
 #. {0} = count
 msgctxt "destructive_action_deleteMany_one"
 msgid "Delete {0} document"
-msgstr "Xoá {0} tài liệu"
+msgstr "Xoá {0} document"
 
 msgctxt "destructive_action_deleteOne"
 msgid "Delete document"
-msgstr "Xoá tài liệu"
+msgstr "Xoá document"
 
 msgctxt "destructive_action_dropCollection"
 msgid "Drop collection"
@@ -2691,21 +2712,21 @@ msgstr "Đồng bộ"
 #. {0} = count
 msgctxt "destructive_action_truncate"
 msgid "Delete all {0} documents"
-msgstr "Xoá toàn bộ {0} tài liệu"
+msgstr "Xoá toàn bộ {0} document"
 
 msgctxt "destructive_action_truncate_one"
 msgid "Delete the only document"
-msgstr "Xoá tài liệu duy nhất"
+msgstr "Xoá document duy nhất"
 
 #. {0} = count
 msgctxt "destructive_action_updateMany"
 msgid "Update {0} documents"
-msgstr "Cập nhật {0} tài liệu"
+msgstr "Cập nhật {0} document"
 
 #. {0} = count
 msgctxt "destructive_action_updateMany_one"
 msgid "Update {0} document"
-msgstr "Cập nhật {0} tài liệu"
+msgstr "Cập nhật {0} document"
 
 #. {0} = count, {1} = names
 msgctxt "destructive_colls_line"
@@ -2732,45 +2753,45 @@ msgstr "Chạy các thao tác phá hủy?"
 #. {0} = target, {1} = count, {2} = size
 msgctxt "destructive_count_coll"
 msgid "{0} holds {1} documents ({2})"
-msgstr "{0} có {1} tài liệu ({2})"
+msgstr "{0} có {1} document ({2})"
 
 #. {0} = target, {1} = count, {2} = size
 msgctxt "destructive_count_coll_one"
 msgid "{0} holds {1} document ({2})"
-msgstr "{0} có {1} tài liệu ({2})"
+msgstr "{0} có {1} document ({2})"
 
 #. {0} = db, {1} = collections, {2} = count
 msgctxt "destructive_count_db"
 msgid "{0} holds {1} collections, {2} documents"
-msgstr "{0} có {1} collection, {2} tài liệu"
+msgstr "{0} có {1} collection, {2} document"
 
 msgctxt "destructive_count_failed"
 msgid "Couldn't count documents."
-msgstr "Không đếm được số tài liệu."
+msgstr "Không đếm được số document."
 
 #. {0} = count, {1} = target
 msgctxt "destructive_count_match"
 msgid "{0} matching documents in {1}"
-msgstr "{0} tài liệu khớp trong {1}"
+msgstr "{0} document khớp trong {1}"
 
 #. {0} = count, {1} = target
 msgctxt "destructive_count_match_one"
 msgid "{0} matching document in {1}"
-msgstr "{0} tài liệu khớp trong {1}"
+msgstr "{0} document khớp trong {1}"
 
 #. {0} = count
 msgctxt "destructive_count_total"
 msgid "{0} documents in total"
-msgstr "Tổng cộng {0} tài liệu"
+msgstr "Tổng cộng {0} document"
 
 #. {0} = count
 msgctxt "destructive_count_total_one"
 msgid "{0} document in total"
-msgstr "Tổng cộng {0} tài liệu"
+msgstr "Tổng cộng {0} document"
 
 msgctxt "destructive_counting"
 msgid "Counting documents…"
-msgstr "Đang đếm tài liệu…"
+msgstr "Đang đếm document…"
 
 #. {0} = index, {1} = target
 msgctxt "destructive_index_line"
@@ -2796,11 +2817,11 @@ msgstr "Tạo khóa mã hóa"
 
 msgctxt "destructive_title_deleteMany"
 msgid "Delete documents"
-msgstr "Xoá tài liệu"
+msgstr "Xoá document"
 
 msgctxt "destructive_title_deleteOne"
 msgid "Delete document"
-msgstr "Xoá tài liệu"
+msgstr "Xoá document"
 
 msgctxt "destructive_title_dropCollection"
 msgid "Drop collection"
@@ -2852,7 +2873,7 @@ msgstr "Làm rỗng nhiều collection"
 
 msgctxt "destructive_title_updateMany"
 msgid "Update documents"
-msgstr "Cập nhật tài liệu"
+msgstr "Cập nhật document"
 
 #. {0} = name
 msgctxt "destructive_type_prompt"
@@ -2929,9 +2950,13 @@ msgctxt "docs_document_saved"
 msgid "Document saved"
 msgstr "Đã lưu document"
 
+msgctxt "document_changed_elsewhere"
+msgid "This document was changed on the server after you opened it, so nothing was saved. Reopen it to see the current version, or save again to replace it with yours."
+msgstr "Document này đã thay đổi trên server sau khi bạn mở, nên chưa lưu gì. Mở lại để xem bản hiện tại, hoặc lưu lần nữa để thay bằng bản của bạn."
+
 msgctxt "document_form_changed_note"
 msgid "This document was changed by an undo. Reopen it to see the current version."
-msgstr "Tài liệu này đã bị thay đổi bởi thao tác hoàn tác. Mở lại để xem phiên bản hiện tại."
+msgstr "Document này đã bị thay đổi bởi thao tác hoàn tác. Mở lại để xem phiên bản hiện tại."
 
 msgctxt "document_form_invalid_fields_error"
 msgid "Some fields are invalid — fix them before saving."
@@ -2982,6 +3007,10 @@ msgctxt "document_form_title_insert"
 msgid "New document"
 msgstr "Document mới"
 
+msgctxt "document_unsaved_close"
+msgid "This document has changes that were not saved. They will be lost."
+msgstr "Document này có thay đổi chưa lưu. Các thay đổi đó sẽ mất."
+
 msgctxt "drop_dialog_confirm_aria"
 msgid "Name to confirm"
 msgstr "Tên để xác nhận"
@@ -2997,6 +3026,10 @@ msgstr "để xác nhận:"
 msgctxt "drop_dialog_drop"
 msgid "Drop"
 msgstr "Xóa"
+
+msgctxt "edit_changed_meanwhile"
+msgid "Nothing was written: this value changed on the server, or the document is gone. Reload to see it."
+msgstr "Chưa ghi gì: giá trị này đã thay đổi trên máy chủ, hoặc document không còn. Hãy tải lại để xem."
 
 #. {0} = env
 msgctxt "env_chip_title"
@@ -3224,7 +3257,7 @@ msgstr "Document này không thỏa quy tắc validation của collection."
 
 msgctxt "explain_advice_create_index"
 msgid "An index on the filtered fields would avoid reading every document."
-msgstr "Một index trên các field đang lọc sẽ tránh phải đọc mọi tài liệu."
+msgstr "Một index trên các field đang lọc sẽ tránh phải đọc mọi document."
 
 msgctxt "explain_advice_in_memory_sort"
 msgid "This sort runs in memory (limited to 100 MB) — an index matching the sort would avoid it."
@@ -3235,8 +3268,8 @@ msgid "Move $match first"
 msgstr "Đưa $match lên đầu"
 
 msgctxt "explain_advice_move_match_first"
-msgid "A $match after a reshaping stage can't use an index — move it to the front."
-msgstr "$match đặt sau stage biến đổi dữ liệu không dùng được index — hãy đưa lên đầu."
+msgid "A $match after a reshaping stage may not be able to use an index — move it to the front."
+msgstr "$match đặt sau stage biến đổi dữ liệu có thể không dùng được index — hãy đưa lên đầu."
 
 #. {0} = snippet, {1} = coll
 msgctxt "explain_confirm_create_index_message"
@@ -3326,7 +3359,7 @@ msgstr "Đang dùng index {0}"
 #. {0} = name
 msgctxt "explain_pane_verdict_ixscan_inefficient"
 msgid "Using index {0}, but scanning far more documents than returned"
-msgstr "Đang dùng index {0}, nhưng quét nhiều tài liệu hơn hẳn số trả về"
+msgstr "Đang dùng index {0}, nhưng quét nhiều document hơn hẳn số trả về"
 
 #. {0} = stage
 msgctxt "explain_pane_verdict_other"
@@ -3413,7 +3446,7 @@ msgstr "Collection"
 
 msgctxt "export_wizard_col_progress"
 msgid "Documents"
-msgstr "Tài liệu"
+msgstr "Document"
 
 msgctxt "export_wizard_col_status"
 msgid "Status"
@@ -3664,12 +3697,12 @@ msgstr "Hãy kết nối {0} trước"
 #. {0} = count
 msgctxt "history_docs"
 msgid "{0} docs"
-msgstr "{0} tài liệu"
+msgstr "{0} document"
 
 #. {0} = count
 msgctxt "history_docs_one"
 msgid "{0} doc"
-msgstr "{0} tài liệu"
+msgstr "{0} document"
 
 msgctxt "history_empty"
 msgid "Nothing run yet"
@@ -4116,7 +4149,7 @@ msgstr "Shard key"
 
 msgctxt "index_status_protectedTtl"
 msgid "Deletes expired documents (TTL)"
-msgstr "Tự xoá tài liệu hết hạn (TTL)"
+msgstr "Tự xoá document hết hạn (TTL)"
 
 msgctxt "index_status_protectedUnique"
 msgid "Keeps values unique"
@@ -4156,6 +4189,10 @@ msgstr "Index"
 msgctxt "index_tab_search"
 msgid "Search indexes"
 msgstr "Search index"
+
+msgctxt "index_ttl_invalid"
+msgid "Expire after needs a whole number of seconds from 0 to 2147483647. 0 deletes each document as soon as its date passes."
+msgstr "Thời gian hết hạn phải là số giây nguyên từ 0 đến 2147483647. Giá trị 0 sẽ xóa mỗi document ngay khi qua ngày của nó."
 
 msgctxt "index_unhide"
 msgid "Unhide"
@@ -4460,7 +4497,7 @@ msgstr "Dùng thanh tiêu đề và nút cửa sổ của hệ điều hành tha
 
 msgctxt "menu_new_document"
 msgid "New document"
-msgstr "Tài liệu mới"
+msgstr "Document mới"
 
 msgctxt "menu_next_tab"
 msgid "Next tab"
@@ -4994,12 +5031,12 @@ msgstr "Lưu"
 #. {0} = count
 msgctxt "peek_selected_count"
 msgid "{0} documents selected"
-msgstr "Đã chọn {0} tài liệu"
+msgstr "Đã chọn {0} document"
 
 #. {0} = count
 msgctxt "peek_selected_count_one"
 msgid "{0} document selected"
-msgstr "Đã chọn {0} tài liệu"
+msgstr "Đã chọn {0} document"
 
 msgctxt "peek_stale_note"
 msgid "This document is no longer in this page of results — your unsaved edits are kept."
@@ -5011,7 +5048,7 @@ msgstr "Ở lại"
 
 msgctxt "peek_still_editing"
 msgid "You're still editing this document — save or discard to act on the selection."
-msgstr "Bạn vẫn đang sửa tài liệu này — lưu hoặc huỷ để thao tác với vùng chọn."
+msgstr "Bạn vẫn đang sửa document này — lưu hoặc huỷ để thao tác với vùng chọn."
 
 msgctxt "peek_title"
 msgid "Document"
@@ -5020,6 +5057,11 @@ msgstr "Document"
 msgctxt "peek_unpin"
 msgid "Unpin"
 msgstr "Bỏ ghim"
+
+#. {0} = count
+msgctxt "pending_changed"
+msgid "Not written because the stored value changed meanwhile: {0}. They stay staged; check them and commit again."
+msgstr "Chưa ghi vì giá trị đã lưu vừa bị thay đổi: {0}. Các sửa đổi vẫn được giữ; hãy kiểm tra rồi lưu lại."
 
 msgctxt "pending_commit"
 msgid "Commit"
@@ -5230,7 +5272,7 @@ msgstr "Thời gian chờ (ms)"
 
 msgctxt "query_tab_stale_after_undo"
 msgid "Documents in these results changed (undo). Run again to refresh."
-msgstr "Tài liệu trong kết quả này đã thay đổi (hoàn tác). Chạy lại để cập nhật."
+msgstr "Document trong kết quả này đã thay đổi (hoàn tác). Chạy lại để cập nhật."
 
 msgctxt "query_tab_status_idle"
 msgid "Edit the statement and run it (toolbar ▶ or right-click → Run)."
@@ -6170,6 +6212,11 @@ msgctxt "session_manager_tooltip_ssh_lock"
 msgid "Disabled while SSH Tunnel is enabled (single-host only)"
 msgstr "Bị khóa khi SSH Tunnel đang bật (chỉ hỗ trợ một host)"
 
+#. {0} = label
+msgctxt "session_other_server"
+msgid "\"{0}\" is still connected to its previous server. Disconnect it, then open it again to use the new address."
+msgstr "\"{0}\" vẫn đang kết nối tới server cũ. Hãy ngắt kết nối rồi mở lại để dùng địa chỉ mới."
+
 msgctxt "session_reconnect_action"
 msgid "Reconnect"
 msgstr "Kết nối lại"
@@ -6276,6 +6323,11 @@ msgstr "Mỗi bảng một collection mới"
 msgctxt "sql_import_title"
 msgid "Import SQL dump into {0}"
 msgstr "Nhập file SQL vào {0}"
+
+#. {0} = count
+msgctxt "sql_import_unreadable"
+msgid "Cannot be read and will be skipped: {0}"
+msgstr "Không đọc được và sẽ bị bỏ qua: {0}"
 
 #. {0} = label, {1} = count
 msgctxt "status_bar_collections"
@@ -6588,21 +6640,21 @@ msgstr "Đã sửa {0}"
 
 msgctxt "undo_conflict_message"
 msgid "This document changed since your edit. Overwrite it with the earlier version?"
-msgstr "Tài liệu này đã thay đổi sau lần sửa của bạn. Ghi đè bằng phiên bản trước?"
+msgstr "Document này đã thay đổi sau lần sửa của bạn. Ghi đè bằng phiên bản trước?"
 
 msgctxt "undo_conflict_title"
 msgid "Document changed"
-msgstr "Tài liệu đã thay đổi"
+msgstr "Document đã thay đổi"
 
 #. {0} = count
 msgctxt "undo_delete"
 msgid "Deleted {0} documents"
-msgstr "Đã xoá {0} tài liệu"
+msgstr "Đã xoá {0} document"
 
 #. {0} = count
 msgctxt "undo_delete_one"
 msgid "Deleted {0} document"
-msgstr "Đã xoá {0} tài liệu"
+msgstr "Đã xoá {0} document"
 
 msgctxt "undo_done"
 msgid "Undone"
@@ -6615,15 +6667,15 @@ msgstr "Thay đổi này không còn hoàn tác được."
 #. {0} = restored, {1} = total, {2} = failed
 msgctxt "undo_failed_restore"
 msgid "Restored {0} of {1}; {2} could not be written and stay in the undo list."
-msgstr "Đã khôi phục {0}/{1}; {2} tài liệu chưa ghi được và vẫn còn trong danh sách hoàn tác."
+msgstr "Đã khôi phục {0}/{1}; {2} document chưa ghi được và vẫn còn trong danh sách hoàn tác."
 
 msgctxt "undo_gone"
 msgid "The document no longer exists."
-msgstr "Tài liệu không còn tồn tại."
+msgstr "Document không còn tồn tại."
 
 msgctxt "undo_insert"
 msgid "Inserted document"
-msgstr "Đã thêm tài liệu"
+msgstr "Đã thêm document"
 
 msgctxt "undo_last"
 msgid "Undo last change"
@@ -6644,21 +6696,26 @@ msgstr "Đã khôi phục {0}/{1} — {2} _id đã tồn tại"
 
 msgctxt "undo_replace"
 msgid "Saved document"
-msgstr "Đã lưu tài liệu"
+msgstr "Đã lưu document"
 
 #. {0} = count
 msgctxt "undo_restored"
 msgid "Restored {0} documents"
-msgstr "Đã khôi phục {0} tài liệu"
+msgstr "Đã khôi phục {0} document"
 
 #. {0} = count
 msgctxt "undo_restored_one"
 msgid "Restored {0} document"
-msgstr "Đã khôi phục {0} tài liệu"
+msgstr "Đã khôi phục {0} document"
 
 msgctxt "undo_snapshot_failed"
 msgid "Couldn't keep a copy of the deleted documents — this delete can't be undone."
-msgstr "Không lưu được bản sao tài liệu đã xoá — không thể hoàn tác lần xoá này."
+msgstr "Không lưu được bản sao document đã xoá — không thể hoàn tác lần xoá này."
+
+#. {0} = count
+msgctxt "unsaved_quit_warning"
+msgid "Unsaved documents or validators that will be lost: {0}."
+msgstr "Số document hoặc validator chưa lưu sẽ bị mất: {0}."
 
 msgctxt "user_create_db_label"
 msgid "Database"
@@ -6736,6 +6793,10 @@ msgstr "Vai trò"
 msgctxt "users_roles_toggle_users"
 msgid "Users"
 msgstr "Người dùng"
+
+msgctxt "validator_constraint_locked"
+msgid "This collection uses the \"constraint\" validation level. MongoDB does not allow changing its validator at that level, so it is read-only here."
+msgstr "Collection này dùng mức kiểm tra \"constraint\". MongoDB không cho đổi validator ở mức này nên ở đây chỉ xem được."
 
 msgctxt "validator_editor_add_field"
 msgid "Add field"

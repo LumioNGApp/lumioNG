@@ -79,8 +79,8 @@ fn src_of(db: &str, coll: &str) -> Source {
 impl CollectionTabs {
     // ── drawer ────────────────────────────────────────────────────────────────────────────────
 
-    /// Opens the drawer on row `row` (`edit`: straight into edit mode). A projected page (hidden
-    /// columns) re-reads the full document first.
+    /// Opens the drawer on row `row` (`edit`: straight into edit mode). A row with hidden columns or
+    /// staged edits re-reads the stored document first.
     pub(super) fn open_peek(self: &Arc<Self>, id: u64, row: usize, edit: bool) {
         let Some(doc) = gb::doc(id, row) else { return };
         self.peek_load(id, doc, edit);
@@ -94,12 +94,15 @@ impl CollectionTabs {
             let Some(t) = st.tab(id) else { return };
             // Read-only sessions get no Edit (0.6.0 hid it; "e" opens the drawer read-only).
             t.peek.read_only = read_only;
-            let projected = !t.saved.hidden.is_empty();
+            let projected = t.rows_projected;
             let seq = t.peek.begin_load(doc.clone(), src_of(&t.db, &t.coll), edit);
-            (seq, projected, t.session.clone(), t.db.clone(), t.coll.clone())
+            let (session, db, coll) = (t.session.clone(), t.db.clone(), t.coll.clone());
+            // Staged edits are drawn over the row: the drawer needs the stored document.
+            let staged = id_json(&doc).is_some_and(|i| st.edits.list(&session, &db, &coll).iter().any(|e| e.id_json == i));
+            (seq, projected || staged, session, db, coll)
         };
-        let (seq, projected, session, db, coll) = job;
-        match id_json(&doc).filter(|_| projected) {
+        let (seq, partial, session, db, coll) = job;
+        match id_json(&doc).filter(|_| partial) {
             None => {
                 if let Some(t) = lock(&self.st).tab(id) {
                     t.peek.finish_load(seq, Ok(doc));
@@ -324,8 +327,8 @@ impl CollectionTabs {
     /// Save (`then_continue`: answering the unsaved-changes question): replace by `_id`, record the
     /// undo entry, show the saved document, reload the tab when it is the document's collection.
     fn peek_save(self: &Arc<Self>, id: u64, then_continue: bool) {
-        let job = lock(&self.st).tab(id).and_then(|t| t.peek.save_request().map(|r| (t.session.clone(), t.db.clone(), t.coll.clone(), r)));
-        let Some((session, tab_db, tab_coll, (doc_id, src, before, after))) = job else {
+        let job = lock(&self.st).tab(id).and_then(|t| t.peek.save_request().map(|r| (t.session.clone(), t.db.clone(), t.coll.clone(), t.peek.expected_json(), t.peek.seq, r)));
+        let Some((session, tab_db, tab_coll, expected, seq, (doc_id, src, before, after))) = job else {
             return self.b.with_ui(|ui| self.push(ui));
         };
         self.b.with_ui(|ui| self.push(ui));
@@ -334,17 +337,21 @@ impl CollectionTabs {
         let json = serde_json::to_string(&after).unwrap_or_default();
         let (s, d, c) = (session.clone(), src.db.clone(), src.coll.clone());
         self.b.run(
-            async move { mutation::replace_document(s, d, c, doc_id, json, None, core.state::<AppState>()).await.map_err(|e| error_msg(&e)) },
+            async move { mutation::replace_document(s, d, c, doc_id, json, expected, None, core.state::<AppState>()).await.map_err(|e| error_msg(&e)) },
             move |ui, res| {
-                let ok = res.is_ok();
+                let (ok, failed) = (res.is_ok(), res.as_ref().err().cloned());
+                let mut shown = None;
                 let next = lock(&me.st).tab(id).map(|t| {
-                    t.peek.save_done(res.map(|()| after.clone()));
-                    if ok && then_continue {
+                    shown = t.peek.save_done(seq, res.map(|()| after.clone()));
+                    if shown == Some(true) && then_continue {
                         t.peek.continue_pending()
                     } else {
                         Next::Nothing
                     }
                 });
+                if let Some(e) = failed.filter(|_| shown.is_none()) {
+                    crate::controllers::toasts::push(ui, crate::ToastLevel::Error, e);
+                }
                 if ok {
                     undo::record(&session, &src.db, &src.coll, UndoKind::Replace { before, after });
                     if src.db == tab_db && src.coll == tab_coll {
@@ -531,7 +538,7 @@ impl CollectionTabs {
         let choosing = m.choosing;
         lock(&self.st).ref_menu = Some(m);
         let (x, y) = lock(&self.st).ref_xy;
-        self.show_menu(MenuCtx { tab, view: View::Table, row: None, path: None, cell: None }, rows, x, y);
+        self.show_menu(MenuCtx { tab, view: View::Table, row: None, doc_id: None, path: None, cell: None }, rows, x, y);
         // "Choose another collection…" gets its filter box (`show_menu` hides it).
         self.b.with_ui(|ui| ui.global::<CollUi>().set_menu_filter_shown(choosing));
     }

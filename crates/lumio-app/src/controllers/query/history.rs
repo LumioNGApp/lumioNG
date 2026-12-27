@@ -5,7 +5,7 @@
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 
-use lumio_domain::query_history::{group_by_day, parse_stored_history, record_run, search_history, serialize_history, DayKey, HistoryEntry, OutcomeKind, RunRecord};
+use lumio_domain::query_history::{group_by_day, holds_secret, parse_stored_history, record_run, search_history, serialize_history, DayKey, HistoryEntry, OutcomeKind, RunRecord};
 
 use crate::bridge::lock;
 use crate::msg::{msg, raw};
@@ -52,9 +52,9 @@ impl History {
         lock(&self.list).iter().find(|e| e.id == id).cloned()
     }
 
-    /// One user-started run; ignored when recording is off.
+    /// One user-started run; ignored when recording is off or the script names a password.
     pub fn record(&self, prefs: &Prefs, e: RunRecord) {
-        if !record_enabled(prefs) {
+        if !record_enabled(prefs) || holds_secret(&e.script) {
             return;
         }
         let text = {

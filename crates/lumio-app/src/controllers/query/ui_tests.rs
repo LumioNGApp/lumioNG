@@ -117,6 +117,16 @@ pub fn query_tab_flow(ui: &AppWindow, nav: &Arc<Nav>, q: &Arc<QueryTabs>, prefs:
     assert_eq!(g.get_error().key, "app_query_session_closed");
     assert!(!g.get_running());
 
+    // ---- one run per tab: Run while running starts nothing, Stop still reaches the first run ----
+    let gen = q.begin_run(id).unwrap();
+    let token = q.with_tab(id, |t| t.cancel.clone()).unwrap();
+    q.run(super::RunKind::All, None);
+    q.execute(id, "shop", "db.orders.find()", true);
+    assert_eq!(q.with_tab(id, |t| (t.gen, t.running)), Some((gen, true)));
+    q.cancel();
+    assert!(token.load(std::sync::atomic::Ordering::Relaxed));
+    q.with_tab(id, |t| (t.running, t.gen) = (false, 0));
+
     // ---- confirm gates ---------------------------------------------------------------------
     editor::set_text(id, "db.orders.deleteMany({ status: 'old' })");
     q.run(super::RunKind::All, None);
@@ -248,7 +258,7 @@ pub fn query_tab_flow(ui: &AppWindow, nav: &Arc<Nav>, q: &Arc<QueryTabs>, prefs:
     // ---- explain: the plan, a suggested index, the confirmation ---------------------------
     g.invoke_set_view("explain".into());
     assert!(g.get_explain_loading(), "the plan is asked for");
-    q.apply_explain(id, 1, Ok(COLLSCAN.into()));
+    q.apply_explain(id, explain_gen(q, id), Ok(COLLSCAN.into()));
     assert!(g.get_has_explain() && !g.get_explain_loading());
     assert_eq!(g.get_verdict(), "collscan");
     assert_eq!(g.get_eff_examined(), "5,000");
@@ -553,7 +563,15 @@ pub fn session_switch_flow(ui: &AppWindow, nav: &Arc<Nav>, q: &Arc<QueryTabs>) {
     assert_eq!(g.get_error().key, "query_tab_select_db_first");
     assert_eq!(g.get_db_label(), "");
     nav.session_closed("s3");
-    assert_eq!(n.get_work_tabs().row_count(), 0, "closing the session closed its tab");
+    // disconnecting_keeps_the_query_tab: its text may exist nowhere else; it only cannot run.
+    assert_eq!(n.get_work_tabs().row_count(), 1);
+    let kept = n.get_work_tabs().row_data(0).unwrap().id as u64;
+    nav.activate_work(kept);
+    assert_eq!(editor::text(kept), "db.a.find()");
+    q.request_run(kept, "db.a.find()".into(), None);
+    assert_eq!(g.get_error().key, "app_query_session_closed");
+    nav.close_work(kept);
+    assert_eq!(n.get_work_tabs().row_count(), 0);
 
     nav.focus_session("s1");
     let id = nav.open_query(Some("s1"), Some("shop"), "db.orders.find({})", None).expect("query tab");
@@ -647,6 +665,12 @@ pub fn session_switch_flow(ui: &AppWindow, nav: &Arc<Nav>, q: &Arc<QueryTabs>) {
     assert_eq!(tab_session(id), "s4");
     assert_eq!((g.get_error().key.as_str(), g.get_running()), ("query_tab_select_db_first", false));
     nav.session_closed("s4");
+    nav.close_work(id);
     nav.focus_session("s1");
     assert_eq!(n.get_work_tabs().row_count(), 0);
+}
+
+/// The number of the newest plan request: only its reply is shown.
+fn explain_gen(q: &Arc<super::QueryTabs>, id: u64) -> u64 {
+    q.with_tab(id, |t| t.explain.gen).unwrap()
 }

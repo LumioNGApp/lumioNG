@@ -869,7 +869,7 @@ export component AppWindow inherits Window {
         width: root.width;
         height: root.height;
         title: @tr("session_manager_delete_title" => "Delete connection");
-        message: @tr("session_manager_delete_message" => "Delete saved connection \"{0}\"? This removes the saved profile only, not any data.", ConnUi.confirm-delete-label);
+        message: @tr("conn_delete_message" => "Delete saved connection \"{0}\"? Its stored passwords and encryption settings go too: a master key kept only here is lost for good. No data on the server is removed.", ConnUi.confirm-delete-label);
         confirm-label: @tr("session_manager_btn_delete" => "Delete");
         danger: true;
         dismiss => { ConnUi.confirm-delete-open = false; }
@@ -889,7 +889,8 @@ export component AppWindow inherits Window {
         message: @tr("namespace_panel_disconnect_confirm_message" => "Disconnect \"{0}\"? Unsaved query tabs stay open but can't run anymore.", SessionsUi.confirm-label)
             + (ToolsUi.jobs-running > 0 ? " " + @tr("jobs_running_warning" => "{0} running task(s) will be cancelled.", ToolsUi.jobs-running) : "")
             + (SessionsUi.confirm-pending == 1 ? " " + @tr("pending_quit_warning_one" => "1 cell edit has not been committed and will be lost.")
-                : SessionsUi.confirm-pending > 1 ? " " + @tr("pending_quit_warning" => "{0} cell edits have not been committed and will be lost.", SessionsUi.confirm-pending) : "");
+                : SessionsUi.confirm-pending > 1 ? " " + @tr("pending_quit_warning" => "{0} cell edits have not been committed and will be lost.", SessionsUi.confirm-pending) : "")
+            + (SessionsUi.confirm-unsaved > 0 ? " " + @tr("unsaved_quit_warning" => "Unsaved documents or validators that will be lost: {0}.", SessionsUi.confirm-unsaved) : "");
         confirm-label: @tr("namespace_panel_menu_disconnect" => "Disconnect");
         danger: true;
         dismiss => { SessionsUi.confirm-open = false; }
